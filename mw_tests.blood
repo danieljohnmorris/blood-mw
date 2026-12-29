@@ -449,3 +449,46 @@ test "Security audit regressions: GCRA overflow clock latch, Vary shadowing + me
     let hit_404 = vc.lookup("GET", "/missing", [], .Some("*"), 1001)
     assert hit_404 is .Hit { response: CachedResponse { status: 404, .. }, .. }
 }
+
+test "middleware pipeline: SecurityHeadersMw and GcraRateLimitMw composition and 429 short-circuit" {
+    let sec = SecurityHeadersMw.strict()
+    let req = MwRequest {
+        method: "GET", path: "/health", headers: [], client_key: "10.0.0.1", now_ns: 1_000_000_000
+    }
+    let resp = apply_middleware<SecurityHeadersMw>(mut sec, req, { _r => MwResponse.ok([111, 107]) })?
+    assert resp.status == 200
+    assert resp.headers.len() >= 4
+
+    let rl = GcraRateLimitMw.new(GcraConfig {
+        rate: 1, period_ms: 1000, burst: 2, max_keys: 64
+    })?
+    let r1 = apply_middleware<GcraRateLimitMw>(mut rl, req, { _r => MwResponse.ok([]) })?
+    assert r1.status == 200
+    let r2 = apply_middleware<GcraRateLimitMw>(mut rl, req, { _r => MwResponse.ok([]) })?
+    assert r2.status == 200
+    // 3rd request at same instant exceeds burst=2 -> short-circuited with 429
+    let r3 = apply_middleware<GcraRateLimitMw>(mut rl, req, { _r => MwResponse.ok([]) })?
+    assert r3.status == 429
+}
+
+test "property: GCRA burst allowance never exceeds burst at constant timestamp" {
+    verify.property(seed: 202606, trials: 100) { mut t =>
+        let burst = t.uint_span(1, 8)
+        let rate = t.uint_span(1, 100)
+        let lim = match try { GcraLimiter.new(GcraConfig { rate: rate, period_ms: 1000, burst: burst, max_keys: 16 })? } {
+            .Ok(l) => l
+            .Err(_) => return false
+        }
+        let allowed_count: u64 = 0
+        for _ in 0..(burst + 3) {
+            let dec = match try { lim.check("k1", 10_000_000_000)? } {
+                .Ok(d) => d
+                .Err(_) => return false
+            }
+            if dec.allowed {
+                allowed_count += 1
+            }
+        }
+        allowed_count == burst
+    }
+}

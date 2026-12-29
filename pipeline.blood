@@ -1,0 +1,119 @@
+namespace mw
+
+/// HTTP request envelope passed through composable `Middleware` layers (`caps: []`).
+@derive(Eq, Show)
+pub struct MwRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<Header>,
+    /// Caller-authenticated rate-limit/session key (e.g. client IP or user ID).
+    pub client_key: str,
+    /// Monotonic timestamp in nanoseconds supplied by the caller.
+    pub now_ns: u64,
+}
+
+/// HTTP response envelope emitted by a handler or short-circuited by a `Middleware` layer.
+@derive(Eq, Show)
+pub struct MwResponse {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+pub fn MwResponse.ok(body: Vec<u8>) -> MwResponse {
+    MwResponse { status: 200, headers: [], body: body.clone() }
+}
+
+pub fn MwResponse.status_only(status: u16) -> MwResponse {
+    MwResponse { status: status, headers: [], body: [] }
+}
+
+/// Result of a middleware `before` hook: continue to the inner handler or short-circuit immediately.
+@derive(Eq, Show)
+pub enum MwAction {
+    Continue,
+    ShortCircuit(MwResponse),
+}
+
+/// Composable, zero-capability (`caps: []`) Tower-style HTTP middleware trait.
+pub trait Middleware {
+    fn before(mut m: Self, req: MwRequest) -> MwAction fails { Error }
+    fn after(mut m: Self, req: MwRequest, mut resp: MwResponse) fails { Error }
+}
+
+/// Execute a single `Middleware` around an inner handler closure, ensuring `after` runs even
+/// on `before` short-circuits unless `before` itself fails.
+pub fn apply_middleware<M: Middleware>(
+    mut mw: M,
+    req: MwRequest,
+    handler: fn(MwRequest) -> MwResponse,
+) -> MwResponse fails { Error } {
+    let resp = match mw.before(req)? {
+        .Continue => handler(req)
+        .ShortCircuit(early) => early
+    }
+    mw.after(req, mut resp)?
+    resp
+}
+
+/// Middleware layer that attaches validated `SecurityHeaders` to every outgoing response.
+@derive(Eq, Show)
+pub struct SecurityHeadersMw {
+    pub headers: SecurityHeaders,
+}
+
+pub fn SecurityHeadersMw.strict() -> SecurityHeadersMw {
+    SecurityHeadersMw { headers: SecurityHeaders.strict() }
+}
+
+impl Middleware for SecurityHeadersMw {
+    fn before(mut m: SecurityHeadersMw, req: MwRequest) -> MwAction fails { Error } {
+        let _ = m
+        let _ = req
+        .Continue
+    }
+
+    fn after(mut m: SecurityHeadersMw, req: MwRequest, mut resp: MwResponse) fails { Error } {
+        let _ = req
+        let sec = m.headers.to_headers()?
+        for h in sec {
+            resp.headers.push(h.clone())
+        }
+    }
+}
+
+/// Middleware layer enforcing a GCRA `GcraLimiter`; emits `429 Too Many Requests` + rate-limit
+/// headers on rejection and attaches `RateLimit-*` headers on allowed responses.
+@derive(Eq, Show)
+pub struct GcraRateLimitMw {
+    pub limiter: GcraLimiter,
+    priv last_headers: Vec<Header>,
+}
+
+pub fn GcraRateLimitMw.new(cfg: GcraConfig) -> GcraRateLimitMw fails { Error } {
+    GcraRateLimitMw {
+        limiter: GcraLimiter.new(cfg)?
+        last_headers: []
+    }
+}
+
+impl Middleware for GcraRateLimitMw {
+    fn before(mut m: GcraRateLimitMw, req: MwRequest) -> MwAction fails { Error } {
+        let dec = m.limiter.check(req.client_key, req.now_ns)?
+        let hdrs = dec.to_headers()
+        if !dec.allowed {
+            m.last_headers = []
+            return .ShortCircuit(MwResponse { status: 429, headers: hdrs, body: [] })
+        }
+        m.last_headers = hdrs
+        .Continue
+    }
+
+    fn after(mut m: GcraRateLimitMw, req: MwRequest, mut resp: MwResponse) fails { Error } {
+        let _ = req
+        for h in m.last_headers {
+            resp.headers.push(h.clone())
+        }
+        m.last_headers = []
+    }
+}
