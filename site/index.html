@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-mw v0.1.0 — Zero-Capability HTTP Middleware & Security Pack</title>
+  <meta name="description" content="Pure-Blood, caps: [] HTTP middleware pack: GCRA rate limiter, AES-256-GCM rotating sessions, stateless CSRF, strict CORS, security headers, and RFC 9111 HTTP cache.">
+  <meta property="og:title" content="blood-mw v0.1.0">
+  <meta property="og:description" content="Pure-Blood, caps: [] HTTP middleware pack: GCRA rate limiter, AES-256-GCM rotating sessions, stateless CSRF, strict CORS, security headers, and RFC 9111 HTTP cache.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/" class="active">blood-mw</a> <a href="https://blood.so">blood.so</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>blood-mw</span><span class="logo-ver">v0.1.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/blood-mw" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>Production HTTP security primitives with zero host capabilities.</h1>
+          <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI middleware pack for Blood web apps: <strong>GCRA rate limiting, AES-256-GCM rotating cookie sessions, stateless HMAC-SHA256 CSRF, strict CORS &amp; security headers, and a bounded RFC 9111 HTTP cache</strong>.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/blood-mw@v0.1.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/blood-mw@v0.1.0">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/blood-mw">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · deterministic, testable, zero C/CRT FFI</span></li>
+          <li><span class="ledger-key">Crypto</span><span class="ledger-val"><strong>AES-256-GCM</strong> rotating sessions · <strong>HMAC-SHA256</strong> CSRF with <code>std.crypto.ct_eq</code></span></li>
+          <li><span class="ledger-key">DoS Bounds</span><span class="ledger-val"><strong>O(1) fail-closed GCRA saturation</strong> · bounded FIFO + metadata+body cache limits</span></li>
+          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>4× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 6/6 scrubbed tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="rate">GCRA Rate Limiter</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="session">AES-256-GCM Sessions</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="cache">RFC 9111 HTTP Cache</button>
+        </div>
+        <div class="tab-panel active" data-panel="rate">
+<pre>let lim = mw.GcraLimiter.new(mw.GcraConfig {
+    rate: 100, period_ms: 60_000, burst: 20, max_keys: 10_000
+})?
+let d = lim.check(&quot;client:ip&quot;, now_ns)?
+let headers = d.to_headers() // X-RateLimit-Limit, Remaining, Reset, Retry-After</pre>
+        </div>
+        <div class="tab-panel" data-panel="session">
+<pre>let k1 = mw.SessionKey.new(1, key_bytes)
+let cipher = mw.SessionCipher.new(mw.SessionConfig.secure_default(&quot;__Host-sid&quot;), k1)?
+
+let sealed = cipher.seal(&quot;user=alice&quot;, fresh_nonce, now_secs, now_secs)?
+let set_cookie = cipher.set_cookie_header(sealed)?
+let data = cipher.open(sealed.as_str(), now_secs + 60)?</pre>
+        </div>
+        <div class="tab-panel" data-panel="cache">
+<pre>let cache = mw.HttpCache.new(true, 1000, 16_777_216)?
+cache.store(mw.StoreRequest {
+    method: &quot;GET&quot;, key: &quot;/api/items&quot;, status: 200, content_type: &quot;application/json&quot;,
+    cache_control: &quot;public, s-maxage=120&quot;, etag: .Some(&quot;\&quot;v1\&quot;&quot;), vary: .Some(&quot;Accept-Encoding&quot;),
+    request_headers: [mw.Header { name: &quot;Accept-Encoding&quot;, value: &quot;gzip&quot; }],
+    body: payload, now_secs: 1000, initial_age_secs: 0,
+})</pre>
+        </div>
+      </div>
+
+      <h2 id="guarantees">Verified Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Shared-Cache Confidentiality</strong></td><td>Refuses caching <code>Authorization</code>/<code>Cookie</code> responses in shared mode unless <code>public</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Conservative Cache-Control</strong></td><td>Quote-aware RFC 9111 parser rejects malformed directives &amp; extension arguments</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Cookie Prefix &amp; Injection Safety</strong></td><td>Enforces <code>__Host-</code>/<code>__Secure-</code> invariants and opaque <code>SealedSessionToken</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Constant-Time CSRF &amp; CORS</strong></td><td><code>std.crypto.ct_eq</code> MAC verification; forbids <code>*</code> + <code>Allow-Credentials: true</code></td><td><span class="badge-ok">Verified</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>blood-mw</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
