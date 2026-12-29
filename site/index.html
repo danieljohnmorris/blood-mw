@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>blood-mw v0.1.0 — Zero-Capability HTTP Middleware & Security Pack</title>
   <meta name="description" content="Pure-Blood, caps: [] HTTP middleware pack: GCRA rate limiter, AES-256-GCM rotating sessions, stateless CSRF, strict CORS, security headers, and RFC 9111 HTTP cache.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
   <meta property="og:title" content="blood-mw v0.1.0">
   <meta property="og:description" content="Pure-Blood, caps: [] HTTP middleware pack: GCRA rate limiter, AES-256-GCM rotating sessions, stateless CSRF, strict CORS, security headers, and RFC 9111 HTTP cache.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,11 +15,17 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
   <div class="stack-bar">
     <div class="stack-bar-inner">
       <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
       <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/" class="active">blood-mw</a> <a href="https://blood.so">blood.so</a>
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/" class="active">blood-mw</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
       </nav>
     </div>
   </div>
@@ -27,7 +35,7 @@
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="#guarantees">Guarantees</a>
         <a href="https://github.com/danieljohnmorris/blood-mw" class="nav-cta">GitHub</a>
       </nav>
     </div>
@@ -37,7 +45,7 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <h1>Production HTTP security primitives with zero host capabilities.</h1>
+          <h1>HTTP security primitives, <span class="ink-stamp">zero capabilities</span>.</h1>
           <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI middleware pack for Blood web apps: <strong>GCRA rate limiting, AES-256-GCM rotating cookie sessions, stateless HMAC-SHA256 CSRF, strict CORS &amp; security headers, and a bounded RFC 9111 HTTP cache</strong>.</p>
           <div class="hero-actions">
             <div class="install-cmd">
@@ -51,7 +59,7 @@
           <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · deterministic, testable, zero C/CRT FFI</span></li>
           <li><span class="ledger-key">Crypto</span><span class="ledger-val"><strong>AES-256-GCM</strong> rotating sessions · <strong>HMAC-SHA256</strong> CSRF with <code>std.crypto.ct_eq</code></span></li>
           <li><span class="ledger-key">DoS Bounds</span><span class="ledger-val"><strong>O(1) fail-closed GCRA saturation</strong> · bounded FIFO + metadata+body cache limits</span></li>
-          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>4× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 6/6 scrubbed tests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 6/6 scrubbed release tests</span></li>
         </ul>
       </div>
     </section>
@@ -90,23 +98,23 @@ cache.store(mw.StoreRequest {
         </div>
       </div>
 
-      <h2 id="guarantees">Verified Guarantees</h2>
+      <h2 id="guarantees">Guarantees</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
           </thead>
           <tbody>
-            <tr><td><strong>Shared-Cache Confidentiality</strong></td><td>Refuses caching <code>Authorization</code>/<code>Cookie</code> responses in shared mode unless <code>public</code></td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Conservative Cache-Control</strong></td><td>Quote-aware RFC 9111 parser rejects malformed directives &amp; extension arguments</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Cookie Prefix &amp; Injection Safety</strong></td><td>Enforces <code>__Host-</code>/<code>__Secure-</code> invariants and opaque <code>SealedSessionToken</code></td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Constant-Time CSRF &amp; CORS</strong></td><td><code>std.crypto.ct_eq</code> MAC verification; forbids <code>*</code> + <code>Allow-Credentials: true</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Shared-Cache Confidentiality</strong></td><td>Refuses caching <code>Authorization</code>/<code>Cookie</code> responses in shared mode unless <code>public</code></td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Conservative Cache-Control</strong></td><td>Quote-aware RFC 9111 parser rejects malformed directives &amp; extension arguments</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Cookie Prefix &amp; Injection Safety</strong></td><td>Enforces <code>__Host-</code>/<code>__Secure-</code> invariants and opaque <code>SealedSessionToken</code></td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Constant-Time CSRF &amp; CORS</strong></td><td><code>std.crypto.ct_eq</code> MAC verification; forbids <code>*</code> + <code>Allow-Credentials: true</code></td><td><span class="badge-ok">Tested</span></td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="callout">
-        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
       </div>
     </div>
   </main>
