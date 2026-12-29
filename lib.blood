@@ -7,4 +7,4 @@ namespace mw
 /// - Stateless HMAC-SHA256 CSRF protection with constant-time verification
 /// - Strict security headers & CORS policy evaluator
 /// - RFC 9111 bounded HTTP response cache (Cache-Control, Vary, ETag/304, Age)
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"

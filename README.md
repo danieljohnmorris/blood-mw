@@ -24,7 +24,7 @@ Zero host capabilities, zero C/CRT FFI, deterministic & testable:
 ## Install
 
 ```sh
-blood pkg add github:danieljohnmorris/blood-mw@v0.1.0
+blood pkg add github:danieljohnmorris/blood-mw@v0.1.1
 ```
 
 ## Verification
