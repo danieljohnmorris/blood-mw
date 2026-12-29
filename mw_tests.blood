@@ -1,0 +1,315 @@
+namespace mw
+
+test "GCRA rate limiter: burst, refill, fail-closed saturation (H05), clock clamping, and cost validation (M06)" {
+    let lim = GcraLimiter.new(GcraConfig {
+        rate: 2        // 2 req/sec (500ms emission interval)
+        period_ms: 1000
+        burst: 3
+        max_keys: 2
+    })?
+
+    let t0: u64 = 10_000_000_000 // 10s
+    let d1 = lim.check("ip:1", t0)?
+    let d2 = lim.check("ip:1", t0)?
+    let d3 = lim.check("ip:1", t0)?
+    let d4 = lim.check("ip:1", t0)?
+    assert d1.allowed && d1.remaining == 2
+    assert d2.allowed && d2.remaining == 1
+    assert d3.allowed && d3.remaining == 0
+    assert !d4.allowed && d4.retry_after_ms == 500 && !d4.saturated
+
+    let hdrs = d4.to_headers()
+    assert hdrs.len() == 4
+    assert hdrs[3] == Header { name: "Retry-After", value: "1" }
+
+    // M06: cost > burst rejected as InvalidConfig (never emits misleading finite retry)
+    assert (try { lim.check_n("ip:1", 4, t0)? }) is .Err(.InvalidConfig(_))
+
+    // After 500ms, exactly 1 more request is allowed!
+    assert lim.check("ip:1", t0 + 500_000_000)?.allowed
+
+    // H05: Saturation fails closed in O(1) without evicting active keys!
+    assert lim.check("ip:2", t0 + 500_000_000)?.allowed
+    let sat = lim.check("ip:3", t0 + 500_000_000)?
+    assert !sat.allowed && sat.saturated
+    assert lim.key_count() == 2
+
+    // Once ip:1 & ip:2 become idle (t0 + 5s), an idle slot is reclaimed in O(1)!
+    assert lim.check("ip:3", t0 + 5_000_000_000)?.allowed
+    assert lim.key_count() == 2
+}
+
+test "AES-256-GCM session cipher: seal/open, opaque token (M01), __Host- prefix (M02), unique kids (M03), checked expiry (H06)" {
+    let k1 = SessionKey.new(1, [1; 32])
+    let k2 = SessionKey.new(2, [2; 32])
+    assert ("$k1").contains("[REDACTED]")
+
+    let cfg = SessionConfig.secure_default("__Host-sid")
+    let c1 = SessionCipher.new(cfg, k1)?
+    let nonce: [u8; 12] = [9; 12]
+    let sealed = c1.seal("user=alice", nonce, 1000, 1000)?
+    assert ("$sealed").contains("[REDACTED]")
+
+    let set_hdr = c1.set_cookie_header(sealed)?
+    assert set_hdr.value.contains("__Host-sid=")
+    assert set_hdr.value.contains("HttpOnly")
+    assert set_hdr.value.contains("Secure")
+    assert set_hdr.value.contains("SameSite=Lax")
+
+    // Normal open + redacted SessionData Show (M11)
+    let opened = c1.open(sealed.as_str(), 1100)?
+    assert opened.payload == "user=alice"
+    assert !opened.needs_rotation
+    assert !("$opened").contains("user=alice")
+
+    // Key rotation: c2 (active=k2, previous=[k1]) decrypts k1 token and flags needs_rotation
+    let c2 = SessionCipher.new(cfg, k2, [k1])?
+    let rotated = c2.open(sealed.as_str(), 1100)?
+    assert rotated.payload == "user=alice" && rotated.key_id == 1 && rotated.needs_rotation
+
+    // Cross-cookie AAD replay & tampered ciphertext fail
+    let c_other = SessionCipher.new(SessionConfig.secure_default("other-cookie"), k1)?
+    assert (try { c_other.open(sealed.as_str(), 1100)? }) is .Err(.Tampered)
+    assert (try { c1.open("${sealed.as_str()}x", 1100)? }) is .Err(.Tampered)
+
+    // H06: Exact boundary expiration (age >= idle_timeout_secs = 3600 -> Expired at 4600!)
+    assert (try { c1.open(sealed.as_str(), 4600)? }) is .Err(.Expired)
+
+    // M02: __Host- prefix with non-root path or secure=false rejected!
+    assert (try {
+        SessionCipher.new(SessionConfig {
+            cookie_name: "__Host-bad", path: "/app", max_age_secs: 60, idle_timeout_secs: 60,
+            same_site: .Lax, secure: true, http_only: true,
+        }, k1)?
+    }) is .Err(.InvalidCookie(_))
+
+    // M03: Duplicate key_id rejected!
+    assert (try { SessionCipher.new(cfg, k1, [SessionKey.new(1, [3; 32])])? }) is .Err(.InvalidConfig(_))
+}
+
+test "CSRF protector: dedicated CsrfKey (M04), require_origin (M05), session binding, Sec-Fetch-Site, and expiry" {
+    let k1 = CsrfKey.new(1, [7; 32])
+    let csrf = CsrfProtector.new(k1, CsrfConfig {
+        ttl_secs: 3600
+        allowed_origins: ["https://app.example.com"]
+        require_origin: true
+    })?
+    let nonce: [u8; 16] = [42; 16]
+    let tok = csrf.mint("sess-alice", nonce, 1000)?
+
+    // Safe method passes without token
+    csrf.verify(CsrfCheckInput {
+        method: "GET", session_id: "sess-alice", token: .None,
+        origin: .None, sec_fetch_site: .None, now_secs: 1010,
+    })?
+
+    // Valid POST passes
+    csrf.verify(CsrfCheckInput {
+        method: "POST", session_id: "sess-alice", token: .Some(tok.clone()),
+        origin: .Some("https://app.example.com"), sec_fetch_site: .Some("same-origin"), now_secs: 1010,
+    })?
+
+    // M05: Missing Origin on POST when require_origin = true MUST fail!
+    assert (try {
+        csrf.verify(CsrfCheckInput {
+            method: "POST", session_id: "sess-alice", token: .Some(tok.clone()),
+            origin: .None, sec_fetch_site: .Some("same-origin"), now_secs: 1010,
+        })?
+    }) is .Err(.CsrfRejected(_))
+
+    // Wrong session ID, cross-site Sec-Fetch-Site, disallowed Origin, and expiry all fail!
+    assert (try {
+        csrf.verify(CsrfCheckInput {
+            method: "POST", session_id: "sess-bob", token: .Some(tok.clone()),
+            origin: .Some("https://app.example.com"), sec_fetch_site: .Some("same-origin"), now_secs: 1010,
+        })?
+    }) is .Err(.CsrfRejected(_))
+    assert (try {
+        csrf.verify(CsrfCheckInput {
+            method: "POST", session_id: "sess-alice", token: .Some(tok.clone()),
+            origin: .Some("https://app.example.com"), sec_fetch_site: .Some("cross-site"), now_secs: 1010,
+        })?
+    }) is .Err(.CsrfRejected(_))
+    assert (try {
+        csrf.verify(CsrfCheckInput {
+            method: "POST", session_id: "sess-alice", token: .Some(tok),
+            origin: .Some("https://app.example.com"), sec_fetch_site: .Some("same-origin"), now_secs: 4600,
+        })?
+    }) is .Err(.Expired)
+}
+
+test "Security headers & strict CORS: M07 Access-Control-Request-Headers validation & M08 strict Origin authority" {
+    let sh = SecurityHeaders.strict().to_headers()?
+    assert sh.len() == 5
+    assert sh[0] == Header { name: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" }
+
+    // Wildcard + credentials rejected; invalid Origin port/hostname rejected (M08)
+    assert (try {
+        CorsPolicy.new(CorsConfig {
+            allow_any_origin: true, allowed_origins: [], allowed_methods: ["GET"],
+            allowed_headers: [], expose_headers: [], allow_credentials: true, max_age_secs: .None,
+        })?
+    }) is .Err(.InvalidConfig(_))
+    assert (try { validate_origin("https://example.com:99999")? }) is .Err(.InvalidOrigin(_))
+    assert (try { validate_origin("https://-bad.example.com")? }) is .Err(.InvalidOrigin(_))
+
+    let cors = CorsPolicy.new(CorsConfig {
+        allow_any_origin: false
+        allowed_origins: ["https://app.example.com"]
+        allowed_methods: ["GET", "POST"]
+        allowed_headers: ["Authorization", "Content-Type"]
+        expose_headers: ["X-Request-Id"]
+        allow_credentials: true
+        max_age_secs: .Some(600)
+    })?
+
+    // M07: Preflight validates Access-Control-Request-Headers case-insensitively!
+    assert cors.evaluate("OPTIONS", .Some("https://app.example.com"), .Some("POST"), ["content-type", "authorization"]) is .PreflightOk(_)
+    assert cors.evaluate("OPTIONS", .Some("https://app.example.com"), .Some("POST"), ["X-Forbidden"]) is .Rejected(_)
+    assert cors.evaluate("OPTIONS", .Some("https://app.example.com"), .Some("DELETE"), []) is .Rejected(_)
+}
+
+test "RFC 9111 HTTP cache: C01 Auth/Cookie shared-cache guard, H01 Cache-Control, H02 multi-variant Vary, H03 GET-only, H04 metadata budget" {
+    let cache = HttpCache.new(true, 10, 256)?
+
+    // C01: Shared cache MUST refuse storing responses to requests with Authorization or Cookie unless `public`!
+    assert !cache.store(StoreRequest {
+        method: "GET", key: "/me", status: 200, content_type: "application/json",
+        cache_control: "max-age=60", etag: .None, vary: .None,
+        request_headers: [Header { name: "Authorization", value: "Bearer secret" }],
+        body: [1, 2, 3], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !cache.store(StoreRequest {
+        method: "GET", key: "/me2", status: 200, content_type: "application/json",
+        cache_control: "max-age=60", etag: .None, vary: .None,
+        request_headers: [Header { name: "Cookie", value: "sid=abc" }],
+        body: [1, 2, 3], now_secs: 1000, initial_age_secs: 0,
+    })
+
+    // H01 + H03: Malformed max-age, qualified private="x", HEAD, and 206 Partial Content rejected!
+    assert !cache.store(StoreRequest {
+        method: "GET", key: "/bad-cc", status: 200, content_type: "text/plain",
+        cache_control: "max-age=abc, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !cache.store(StoreRequest {
+        method: "HEAD", key: "/head", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !cache.store(StoreRequest {
+        method: "GET", key: "/partial", status: 206, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+
+    // H02: Multiple Vary variants coexist under one key AND absent vs empty header are distinct!
+    assert cache.store(StoreRequest {
+        method: "GET", key: "/items", status: 200, content_type: "application/json",
+        cache_control: "public, s-maxage=120", etag: .Some("\"v-gz\""), vary: .Some("Accept-Encoding"),
+        request_headers: [Header { name: "Accept-Encoding", value: "gzip" }],
+        body: [1, 2, 3, 4], now_secs: 1000, initial_age_secs: 10,
+    })
+    assert cache.store(StoreRequest {
+        method: "GET", key: "/items", status: 200, content_type: "application/json",
+        cache_control: "public, s-maxage=120", etag: .Some("\"v-none\""), vary: .Some("Accept-Encoding"),
+        request_headers: [], // absent Accept-Encoding!
+        body: [5, 6], now_secs: 1000, initial_age_secs: 10,
+    })
+    assert cache.len() == 2
+
+    // Gzip hit includes initial_age (10) + residence (20) = 30!
+    assert cache.lookup("GET", "/items", [Header { name: "accept-encoding", value: "gzip" }], .None, 1020) is .Hit { age_secs: 30, .. }
+    // Absent Accept-Encoding hits the second variant; present-but-empty Accept-Encoding misses!
+    assert cache.lookup("GET", "/items", [], .None, 1020) is .Hit { age_secs: 30, .. }
+    assert cache.lookup("GET", "/items", [Header { name: "accept-encoding", value: "" }], .None, 1020) == .Miss
+    // Weak If-None-Match -> 304 NotModified
+    assert cache.lookup("GET", "/items", [Header { name: "accept-encoding", value: "gzip" }], .Some("W/\"v-gz\""), 1020) == .NotModified { etag: "\"v-gz\"", age_secs: 30 }
+    // Stale at 1000 + (120 - 10) = 1110 -> Miss
+    assert cache.lookup("GET", "/items", [Header { name: "accept-encoding", value: "gzip" }], .None, 1110) == .Miss
+}
+
+test "Round 2 regressions: H01 malformed restrictive Cache-Control, H04 FIFO/Vary bounds, M10 in-place replacement, M11 redacted GcraLimiter, backward clock" {
+    // H01: Malformed restrictive directives & qualified private/no-cache MUST fail closed!
+    let c = HttpCache.new(true, 4, 256)?
+    assert !c.store(StoreRequest {
+        method: "GET", key: "/m1", status: 200, content_type: "text/plain",
+        cache_control: "no-store=1, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !c.store(StoreRequest {
+        method: "GET", key: "/m2", status: 200, content_type: "text/plain",
+        cache_control: "private=\"Set-Cookie\", max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !c.store(StoreRequest {
+        method: "GET", key: "/m3", status: 200, content_type: "text/plain",
+        cache_control: "max-age=60, max-age=30", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    // Malformed extension argument attempting to absorb `no-store` inside an unquoted string MUST fail closed!
+    assert !c.store(StoreRequest {
+        method: "GET", key: "/m4", status: 200, content_type: "text/plain",
+        cache_control: "ext=bad\"quote, no-store\", max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    // Well-formed unknown extension alongside valid max-age is accepted.
+    assert c.store(StoreRequest {
+        method: "GET", key: "/m5", status: 200, content_type: "text/plain",
+        cache_control: "public, stale-while-revalidate=30, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert c.remove("/m5")
+
+    // H04: Explicit store + remove churn compacts FIFO order and restores total_bytes == 0!
+    for i in 0..30 {
+        let k = "/churn/$i"
+        assert c.store(StoreRequest {
+            method: "GET", key: k.clone(), status: 200, content_type: "text/plain",
+            cache_control: "public, max-age=60", etag: .None, vary: .None,
+            request_headers: [], body: [1, 2, 3, 4], now_secs: 1000, initial_age_secs: 0,
+        })
+        assert c.remove(k)
+    }
+    assert c.len() == 0
+    assert c.total_bytes() == 0
+
+    // H04: Excessive empty Vary values (> MAX_VARY_VALUES_PER_ENTRY = 32) rejected!
+    let spam_hdrs: Vec<Header> = []
+    for _ in 0..35 {
+        spam_hdrs.push(Header { name: "X-Custom", value: "" })
+    }
+    assert !c.store(StoreRequest {
+        method: "GET", key: "/spam-vary", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .Some("X-Custom"),
+        request_headers: spam_hdrs, body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+
+    // M10: Replacing an existing variant at capacity does NOT spuriously evict another key!
+    let cap_cache = HttpCache.new(true, 2, 256)?
+    assert cap_cache.store(StoreRequest {
+        method: "GET", key: "/a", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert cap_cache.store(StoreRequest {
+        method: "GET", key: "/b", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [2], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert cap_cache.store(StoreRequest {
+        method: "GET", key: "/b", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [3], now_secs: 1001, initial_age_secs: 0,
+    })
+    assert cap_cache.len() == 2
+    assert cap_cache.lookup("GET", "/a", [], .None, 1002) is .Hit { .. }
+
+    // M11 + backward clock in GcraLimiter
+    let lim = GcraLimiter.new(GcraConfig { rate: 1, period_ms: 1000, burst: 2, max_keys: 4 })?
+    assert lim.check("secret-client-ip", 5_000_000_000)?.allowed
+    assert !("$lim").contains("secret-client-ip")
+    // Backward timestamp (1s < 5s) is clamped to 5s and behaves deterministically
+    assert lim.check("secret-client-ip", 1_000_000_000)?.allowed
+    assert !lim.check("secret-client-ip", 1_000_000_000)?.allowed
+}

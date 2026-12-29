@@ -1,0 +1,219 @@
+namespace mw
+
+/// Dedicated HMAC-SHA256 CSRF signing key (distinct from `SessionKey` to prevent cross-purpose key reuse).
+@derive(Copy, Eq)
+pub struct CsrfKey {
+    pub key_id: u8,
+    priv raw: [u8; 32],
+}
+
+pub fn CsrfKey.new(key_id: u8, raw: [u8; 32]) -> CsrfKey {
+    CsrfKey { key_id: key_id, raw: raw }
+}
+
+impl std.Show for CsrfKey {
+    fn show(k: CsrfKey, mut out: str) {
+        out.push("CsrfKey { key_id: ${k.key_id}, raw: [REDACTED] }")
+    }
+}
+
+/// Stateless HMAC-SHA256 CSRF protector with key rotation, session binding, constant-time
+/// MAC verification (`std.crypto.ct_eq`), and explicit `Origin` / `Sec-Fetch-Site` policy (`caps: []`).
+/// Note: stateless tokens are replayable until `ttl_secs` expires.
+@derive(Eq)
+pub struct CsrfProtector {
+    priv active: CsrfKey,
+    priv previous: Vec<CsrfKey>,
+    priv ttl_secs: u64,
+    priv allowed_origins: Vec<str>,
+    priv require_origin: bool,
+}
+
+impl std.Show for CsrfProtector {
+    fn show(c: CsrfProtector, mut out: str) {
+        out.push("CsrfProtector { active_key_id: ${c.active.key_id}, previous_keys: ${c.previous.len()}, ttl_secs: ${c.ttl_secs}, require_origin: ${c.require_origin} }")
+    }
+}
+
+/// Configuration for `CsrfProtector.new`.
+@derive(Eq, Show)
+pub struct CsrfConfig {
+    pub ttl_secs: u64,
+    pub allowed_origins: Vec<str>,
+    /// When `true` and `allowed_origins` is non-empty, unsafe requests missing `Origin` are rejected.
+    pub require_origin: bool,
+}
+
+pub fn CsrfProtector.new(
+    active: CsrfKey,
+    cfg: CsrfConfig,
+    previous: Vec<CsrfKey> = [],
+) -> CsrfProtector fails { Error } {
+    if cfg.ttl_secs == 0 || cfg.ttl_secs > 86_400 {
+        fail .InvalidConfig("CSRF ttl_secs must be in 1..=86400")
+    }
+    if cfg.require_origin && cfg.allowed_origins.is_empty() {
+        fail .InvalidConfig("require_origin = true requires at least one allowed_origin")
+    }
+    for orig in cfg.allowed_origins {
+        validate_origin(orig)?
+    }
+    if previous.len() > MAX_PREVIOUS_KEYS {
+        fail .InvalidConfig("previous key count exceeds MAX_PREVIOUS_KEYS ($MAX_PREVIOUS_KEYS)")
+    }
+    let seen = Set.new<u8>()
+    seen.insert(active.key_id)
+    for pk in previous {
+        if seen.contains(pk.key_id) {
+            fail .InvalidConfig("duplicate CSRF key_id ${pk.key_id}")
+        }
+        seen.insert(pk.key_id)
+    }
+    CsrfProtector {
+        active: active
+        previous: previous.clone()
+        ttl_secs: cfg.ttl_secs
+        allowed_origins: cfg.allowed_origins.clone()
+        require_origin: cfg.require_origin
+    }
+}
+
+/// Returns `true` for RFC 9110 safe HTTP methods that do not mutate state (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+pub fn is_safe_http_method(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+}
+
+priv fn validate_session_id(session_id: str) fails { Error } {
+    if session_id.is_empty() || session_id.len() > 256 {
+        fail .InvalidToken("session_id must be 1..=256 bytes")
+    }
+}
+
+priv fn csrf_mac(key: [u8; 32], key_id: u8, session_id: str, issued_at: i64, nonce_b64: str) -> [u8; 32] {
+    let msg = "blood-mw:csrf:v1|${key_id}|${session_id.len()}:${session_id}|${issued_at}|${nonce_b64}"
+    std.crypto.hmac_sha256(key, std.bytes.of_str(msg).view_of())
+}
+
+/// Mint a signed CSRF token bound to `session_id` and `issued_at` using a fresh 16-byte `nonce`.
+/// Format: `v1.<kid>.<issued_at>.<nonce_b64>.<mac_b64>`
+pub fn CsrfProtector.mint(
+    c: CsrfProtector,
+    session_id: str,
+    nonce: [u8; 16],
+    issued_at: i64,
+) -> str fails { Error } {
+    validate_session_id(session_id)?
+    let nonce_b64 = std.enc.base64_str(nonce, .UrlNoPad)
+    let mac = csrf_mac(c.active.raw, c.active.key_id, session_id, issued_at, nonce_b64)
+    let mac_b64 = std.enc.base64_str(mac, .UrlNoPad)
+    "v1.${c.active.key_id}.${issued_at}.${nonce_b64}.${mac_b64}"
+}
+
+/// Request context for CSRF verification (redacted `Show` avoids leaking session_id or token).
+@derive(Eq)
+pub struct CsrfCheckInput {
+    pub method: str,
+    pub session_id: str,
+    pub token: Option<str>,
+    pub origin: Option<str>,
+    pub sec_fetch_site: Option<str>,
+    pub now_secs: i64,
+}
+
+impl std.Show for CsrfCheckInput {
+    fn show(i: CsrfCheckInput, mut out: str) {
+        let has_tok = i.token is .Some(_)
+        out.push("CsrfCheckInput { method: \"${i.method}\", has_token: $has_tok, now_secs: ${i.now_secs} }")
+    }
+}
+
+/// Verify an incoming request against CSRF attacks.
+pub fn CsrfProtector.verify(c: CsrfProtector, input: CsrfCheckInput) fails { Error } {
+    if is_safe_http_method(input.method) {
+        return
+    }
+    validate_session_id(input.session_id) catch { _ => fail .CsrfRejected("invalid session_id") }
+
+    if input.sec_fetch_site is .Some(sfs) {
+        let low = to_ascii_lower(sfs.trim())
+        if low != "same-origin" && low != "same-site" && low != "none" {
+            fail .CsrfRejected("Sec-Fetch-Site rejected")
+        }
+    }
+    if !c.allowed_origins.is_empty() {
+        match input.origin {
+            .Some(orig) => {
+                let matched = for allowed in c.allowed_origins {
+                    if allowed == orig {
+                        break true
+                    }
+                } else { false }
+                if !matched {
+                    fail .CsrfRejected("Origin not in allowed_origins")
+                }
+            }
+            .None => {
+                if c.require_origin {
+                    fail .CsrfRejected("missing required Origin header")
+                }
+            }
+        }
+    }
+
+    let .Some(tok) = input.token else { fail .CsrfRejected("missing CSRF token") }
+    if tok.len() > 512 {
+        fail .CsrfRejected("CSRF token exceeds max length")
+    }
+    let parts = tok.split(".")
+    if parts.len() != 5 || parts[0] != "v1" {
+        fail .CsrfRejected("malformed CSRF token")
+    }
+    let kid_u64 = parse_u64_strict(parts[1]) catch { _ => fail .CsrfRejected("invalid key_id") }
+    if kid_u64 > 255 || parts[1] != "$kid_u64" {
+        fail .CsrfRejected("invalid key_id")
+    }
+    let kid = kid_u64.to_u8()
+    let issued_at = parse_i64_strict(parts[2]) catch { _ => fail .CsrfRejected("invalid timestamp") }
+    if parts[2] != "$issued_at" {
+        fail .CsrfRejected("non-canonical timestamp")
+    }
+
+    // Canonical 16-byte nonce encoding (22 UrlNoPad base64 chars).
+    let nonce_b64 = parts[3]
+    if nonce_b64.len() != 22 {
+        fail .CsrfRejected("invalid nonce encoding")
+    }
+    let nonce_bytes = std.enc.base64_decode_vec(nonce_b64, .UrlNoPad) catch { _ => fail .CsrfRejected("invalid nonce") }
+    if nonce_bytes.len() != 16 {
+        fail .CsrfRejected("invalid nonce length")
+    }
+
+    let got_mac = std.enc.base64_decode_vec(parts[4], .UrlNoPad) catch { _ => fail .CsrfRejected("invalid MAC encoding") }
+    if got_mac.len() != 32 {
+        fail .CsrfRejected("invalid MAC length")
+    }
+
+    let key_raw: Option<[u8; 32]> = .None
+    if c.active.key_id == kid {
+        key_raw = .Some(c.active.raw)
+    } else {
+        for pk in c.previous {
+            if pk.key_id == kid {
+                key_raw = .Some(pk.raw)
+                break
+            }
+        }
+    }
+    let .Some(raw_key) = key_raw else { fail .CsrfRejected("unknown CSRF key_id") }
+
+    let expected = csrf_mac(raw_key, kid, input.session_id, issued_at, nonce_b64)
+    if !std.crypto.ct_eq(got_mac.view_of(), expected) {
+        fail .CsrfRejected("CSRF signature mismatch")
+    }
+    if is_future_skewed(issued_at, input.now_secs, MAX_CLOCK_SKEW_SECS) {
+        fail .CsrfRejected("CSRF token timestamp in future")
+    }
+    if is_expired_at(issued_at, input.now_secs, c.ttl_secs) {
+        fail .Expired
+    }
+}

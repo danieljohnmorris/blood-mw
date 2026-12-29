@@ -1,0 +1,187 @@
+namespace mw
+
+/// Maximum TTL/lifetime in seconds accepted by session, CSRF, and cache configs (10 years).
+/// Fits safely in `i64` with ample headroom for checked timestamp arithmetic.
+pub const MAX_TTL_SECS: u64 = 315_360_000
+
+/// Uniform error type for `blood-mw`.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig(str),
+    InvalidHeader(str),
+    InvalidCookie(str),
+    InvalidToken(str),
+    InvalidOrigin(str),
+    Expired,
+    Tampered,
+    CsrfRejected(str),
+    CacheLimitExceeded(u64),
+    Overflow(str),
+}
+
+/// An HTTP header name/value pair (redacted `Show` avoids leaking Cookie/Authorization values).
+@derive(Eq)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+impl std.Show for Header {
+    fn show(h: Header, mut out: str) {
+        out.push("Header { name: \"${h.name}\", value_len: ${h.value.len()} }")
+    }
+}
+
+/// Overflow-safe ceiling division (`ceil(a / b)` for `b > 0`, never overflows `a + b - 1`).
+pub fn ceil_div(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0
+    }
+    let q = a / b
+    if a % b > 0 { q + 1 } else { q }
+}
+
+/// Overflow-safe check: is `ts > now + skew`?
+priv fn is_future_skewed(ts: i64, now: i64, skew: i64) -> bool {
+    if ts <= now {
+        return false
+    }
+    // Both ts and now may be near i64 bounds; compare using safe subtraction when same sign,
+    // or check if `now <= i64.MAX - skew`.
+    if now > std.i64.MAX - skew {
+        return false
+    }
+    ts > now + skew
+}
+
+/// Overflow-safe check: is `now - ts >= ttl_secs` (expired at or after lifetime)?
+/// Requires `ttl_secs <= MAX_TTL_SECS`.
+priv fn is_expired_at(ts: i64, now: i64, ttl_secs: u64) -> bool {
+    if now <= ts {
+        return false
+    }
+    let ttl_i64 = ttl_secs.to_i64()
+    if ts > std.i64.MAX - ttl_i64 {
+        return false
+    }
+    now >= ts + ttl_i64
+}
+
+/// Validate an RFC 7230 HTTP token (used for HTTP methods, header names, and cookie names).
+pub fn validate_http_token(field: str, token: str, max_len: u64) fails { Error } {
+    if token.is_empty() || token.len() > max_len {
+        fail .InvalidHeader("$field must be 1..=$max_len bytes")
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+            || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+            || b == 96 || b == 124 || b == 126
+        if !ok {
+            fail .InvalidHeader("invalid RFC 7230 token in $field")
+        }
+    }
+}
+
+/// Validate an HTTP header name (1..=128 RFC 7230 token bytes).
+pub fn validate_header_name(name: str) fails { Error } {
+    validate_http_token("header name", name, 128)?
+}
+
+/// Validate an HTTP header value (no NUL, CR, LF, or CTLs other than HTAB; max 8192 bytes).
+pub fn validate_header_value(value: str) fails { Error } {
+    if value.len() > 8192 {
+        fail .InvalidHeader("header value exceeds 8192 bytes")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 {
+            fail .InvalidHeader("header value must not contain control characters, CR, or LF")
+        }
+    }
+}
+
+/// Lowercase ASCII string helper.
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let r = try { out.to_str()? }
+    match r {
+        .Ok(res) => res
+        .Err(_) => ""
+    }
+}
+
+/// Strict, overflow-checked unsigned 64-bit ASCII decimal parser (no whitespace allowed).
+pub fn parse_u64_exact(raw: str) -> u64 fails { Error } {
+    if raw.is_empty() {
+        fail .InvalidHeader("expected unsigned integer, got empty string")
+    }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidHeader("invalid decimal digit")
+        }
+        let d = (b - 48).to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .Overflow("u64 overflow")
+        }
+        val = val * 10 + d
+    }
+    val
+}
+
+/// Strict, overflow-checked unsigned 64-bit ASCII decimal parser (trims outer whitespace).
+pub fn parse_u64_strict(raw: str) -> u64 fails { Error } {
+    parse_u64_exact(raw.trim())?
+}
+
+/// Strict, overflow-checked signed 64-bit ASCII decimal parser (for Unix timestamps).
+pub fn parse_i64_strict(raw: str) -> i64 fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidToken("expected integer, got empty string")
+    }
+    let neg = false
+    let start: u64 = 0
+    if trimmed.byte(0) == 45 {
+        neg = true
+        start = 1
+        if trimmed.len() == 1 {
+            fail .InvalidToken("invalid negative integer")
+        }
+    }
+    let val: u64 = 0
+    let max_mag: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidToken("invalid integer")
+        }
+        let d = (b - 48).to_u64()
+        if val > (max_mag - d) / 10 {
+            fail .Overflow("i64 overflow")
+        }
+        val = val * 10 + d
+    }
+    if neg {
+        if val == 9_223_372_036_854_775_808u64 {
+            std.i64.MIN
+        } else {
+            -(val.to_i64())
+        }
+    } else {
+        val.to_i64()
+    }
+}

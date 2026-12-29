@@ -1,0 +1,643 @@
+namespace mw
+
+/// Maximum primary cache key length in bytes.
+pub const MAX_CACHE_KEY_BYTES: u64 = 1024
+/// Maximum distinct `Vary` header names tracked per cached response.
+pub const MAX_VARY_HEADERS: u64 = 16
+/// Maximum total captured `Vary` header values across all `Vary` slots per cached response.
+pub const MAX_VARY_VALUES_PER_ENTRY: u64 = 32
+/// Fixed logical byte overhead charged per retained `Vary` slot and per captured value string.
+priv const VARY_ITEM_OVERHEAD_BYTES: u64 = 16
+/// Maximum stored variants per primary cache key.
+pub const MAX_VARIANTS_PER_KEY: u64 = 8
+
+/// Parsed RFC 9111 `Cache-Control` response directives (conservative on malformed/ambiguous directives).
+@derive(Copy, Eq, Show)
+pub struct CacheControl {
+    pub max_age: Option<u64>,
+    pub s_maxage: Option<u64>,
+    pub no_store: bool,
+    pub no_cache: bool,
+    pub is_private: bool,
+    pub is_public: bool,
+    pub must_revalidate: bool,
+    /// True if any directive was malformed, duplicated with a conflicting value, or qualified (`private="..."`).
+    pub has_invalid_or_unsupported: bool,
+}
+
+/// Quote-aware split of comma-delimited HTTP list values (preserves commas inside `"..."`).
+priv fn split_quoted_csv(raw: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if escaped {
+            cur.push_byte(b)
+            escaped = false
+            continue
+        }
+        if in_quotes {
+            if b == 92 { // '\'
+                cur.push_byte(b)
+                escaped = true
+            } else if b == 34 { // '"'
+                cur.push_byte(b)
+                in_quotes = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else {
+            if b == 34 {
+                cur.push_byte(b)
+                in_quotes = true
+            } else if b == 44 { // ','
+                let s = cur.to_str() catch { _ => fail .InvalidHeader("invalid UTF-8 in header list") }
+                out.push(s)
+                cur = std.bytes.Bytes.new()
+            } else {
+                cur.push_byte(b)
+            }
+        }
+    }
+    if in_quotes || escaped {
+        fail .InvalidHeader("unterminated quoted string in header list")
+    }
+    let last = cur.to_str() catch { _ => fail .InvalidHeader("invalid UTF-8 in header list") }
+    out.push(last)
+    out
+}
+
+/// Validate a Cache-Control directive argument: either a complete RFC 9110 quoted-string
+/// (`"..."` with no unescaped interior quotes) or a strict RFC 7230 HTTP token.
+priv fn is_valid_cc_arg(arg: str) -> bool {
+    if arg.is_empty() || arg.len() > 256 {
+        return false
+    }
+    if arg.starts_with("\"") {
+        if arg.len() < 2 || !arg.ends_with("\"") {
+            return false
+        }
+        let escaped = false
+        for i in 1..(arg.len() - 1) {
+            let b = arg.byte(i)
+            if escaped {
+                if (b < 32 && b != 9) || b == 127 { return false }
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 || (b < 32 && b != 9) || b == 127 {
+                return false
+            }
+        }
+        return !escaped
+    }
+    let tok_ok = try { validate_http_token("Cache-Control arg", arg, 256)? }
+    tok_ok is .Ok(_)
+}
+
+/// Quote-aware RFC 9111 `Cache-Control` parser.
+/// Conservatively flags malformed directives, invalid numbers, duplicate freshness directives,
+/// or qualified `private="..."`/`no-cache="..."` so the cache fails closed (non-cacheable).
+pub fn parse_cache_control(raw: str) -> CacheControl {
+    let cc = CacheControl {
+        max_age: .None
+        s_maxage: .None
+        no_store: false
+        no_cache: false
+        is_private: false
+        is_public: false
+        must_revalidate: false
+        has_invalid_or_unsupported: false
+    }
+    let parts_res = try { split_quoted_csv(raw)? }
+    let parts = match parts_res {
+        .Ok(p) => p
+        .Err(_) => {
+            cc.has_invalid_or_unsupported = true
+            return cc
+        }
+    }
+    for part in parts {
+        let tok = part.trim()
+        if tok.is_empty() { continue }
+
+        // Split into directive name and optional `=value` argument.
+        let eq_idx: Option<u64> = .None
+        for i in 0..tok.len() {
+            if tok.byte(i) == 61 {
+                eq_idx = .Some(i)
+                break
+            }
+        }
+        let name_raw = match eq_idx {
+            .Some(ei) => tok[0..ei].trim().clone()
+            .None => tok.clone()
+        }
+        let name_valid = try { validate_http_token("Cache-Control directive", name_raw, 64)? }
+        if name_valid is .Err(_) {
+            cc.has_invalid_or_unsupported = true
+            continue
+        }
+        let name = to_ascii_lower(name_raw)
+        let has_arg = eq_idx is .Some(_)
+        let arg_raw = match eq_idx {
+            .Some(ei) => tok[(ei + 1)..tok.len()].trim().clone()
+            .None => ""
+        }
+        if has_arg && !is_valid_cc_arg(arg_raw) {
+            cc.has_invalid_or_unsupported = true
+            continue
+        }
+
+        if name == "no-store" {
+            cc.no_store = true
+            if has_arg { cc.has_invalid_or_unsupported = true }
+        } else if name == "no-cache" {
+            cc.no_cache = true
+            if has_arg { cc.has_invalid_or_unsupported = true }
+        } else if name == "private" {
+            cc.is_private = true
+            if has_arg { cc.has_invalid_or_unsupported = true }
+        } else if name == "public" {
+            if has_arg { cc.has_invalid_or_unsupported = true }
+            else { cc.is_public = true }
+        } else if name == "must-revalidate" {
+            cc.must_revalidate = true
+            if has_arg { cc.has_invalid_or_unsupported = true }
+        } else if name == "max-age" {
+            if !has_arg {
+                cc.has_invalid_or_unsupported = true
+            } else {
+                let unq = if arg_raw.len() >= 2 && arg_raw.starts_with("\"") && arg_raw.ends_with("\"") {
+                    arg_raw[1..(arg_raw.len() - 1)].clone()
+                } else {
+                    arg_raw
+                }
+                let v = try { parse_u64_exact(unq)? }
+                match v {
+                    .Ok(secs) => {
+                        if cc.max_age is .Some(_) { cc.has_invalid_or_unsupported = true }
+                        else { cc.max_age = .Some(secs) }
+                    }
+                    .Err(_) => cc.has_invalid_or_unsupported = true
+                }
+            }
+        } else if name == "s-maxage" {
+            if !has_arg {
+                cc.has_invalid_or_unsupported = true
+            } else {
+                let unq = if arg_raw.len() >= 2 && arg_raw.starts_with("\"") && arg_raw.ends_with("\"") {
+                    arg_raw[1..(arg_raw.len() - 1)].clone()
+                } else {
+                    arg_raw
+                }
+                let v = try { parse_u64_exact(unq)? }
+                match v {
+                    .Ok(secs) => {
+                        if cc.s_maxage is .Some(_) { cc.has_invalid_or_unsupported = true }
+                        else { cc.s_maxage = .Some(secs) }
+                    }
+                    .Err(_) => cc.has_invalid_or_unsupported = true
+                }
+            }
+        }
+    }
+    cc
+}
+
+/// Complete-representation cacheable status codes (explicitly excludes `206 Partial Content`).
+pub fn is_cacheable_status(status: u16) -> bool {
+    status == 200 || status == 203 || status == 204
+        || status == 300 || status == 301 || status == 404 || status == 405
+        || status == 410 || status == 414 || status == 501
+}
+
+/// Captured `Vary` request-header state preserving absence (`.None`) vs present values (`.Some(vals)`).
+@derive(Eq)
+pub struct VarySlot {
+    pub lower_name: str,
+    pub values: Option<Vec<str>>,
+}
+
+/// A cached complete HTTP GET response (redacted `Show` avoids leaking response bodies).
+@derive(Eq)
+pub struct CachedResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub etag: Option<str>,
+    pub vary_slots: Vec<VarySlot>,
+    pub body: Vec<u8>,
+    pub stored_at_secs: i64,
+    pub initial_age_secs: u64,
+    pub ttl_secs: u64,
+    pub logical_bytes: u64,
+}
+
+impl std.Show for CachedResponse {
+    fn show(r: CachedResponse, mut out: str) {
+        out.push("CachedResponse { status: ${r.status}, body_len: ${r.body.len()}, logical_bytes: ${r.logical_bytes} }")
+    }
+}
+
+/// Outcome of an HTTP cache lookup.
+@derive(Eq, Show)
+pub enum CacheLookup {
+    /// Fresh cache hit with computed total `Age` (`initial_age_secs + residence_secs`).
+    Hit { response: CachedResponse, age_secs: u64 },
+    /// Client's `If-None-Match` matched the cached `ETag`; reply `304 Not Modified`.
+    NotModified { etag: str, age_secs: u64 },
+    /// Cache miss, stale, or unmatched `Vary`.
+    Miss,
+}
+
+/// Response input for `HttpCache.store` (redacted `Show` avoids leaking headers/body).
+@derive(Eq)
+pub struct StoreRequest {
+    pub method: str,
+    pub key: str,
+    pub status: u16,
+    pub content_type: str,
+    pub cache_control: str,
+    pub etag: Option<str>,
+    pub vary: Option<str>,
+    pub request_headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub now_secs: i64,
+    /// Upstream `Age` header value in seconds (`0` if originating directly).
+    pub initial_age_secs: u64,
+}
+
+impl std.Show for StoreRequest {
+    fn show(r: StoreRequest, mut out: str) {
+        out.push("StoreRequest { method: \"${r.method}\", status: ${r.status}, body_len: ${r.body.len()} }")
+    }
+}
+
+/// Bounded in-memory HTTP response cache for complete `GET` representations (`caps: []`).
+/// Enforces RFC 9111 shared-cache `Authorization`/`Cookie` restrictions, conservative quote-aware
+/// `Cache-Control`, multi-variant `Vary` matching (distinguishing absent vs empty headers),
+/// metadata + body byte accounting, and amortized O(1) FIFO eviction.
+@derive(Eq)
+pub struct HttpCache {
+    priv is_shared: bool,
+    priv max_entries: u64,
+    priv max_total_bytes: u64,
+    priv total_bytes: u64,
+    priv total_variants: u64,
+    priv entries: Map<str, Vec<CachedResponse>>,
+    priv order: Vec<str>,
+    priv order_head: u64,
+}
+
+impl std.Show for HttpCache {
+    fn show(c: HttpCache, mut out: str) {
+        out.push("HttpCache { is_shared: ${c.is_shared}, variants: ${c.total_variants}, total_bytes: ${c.total_bytes} }")
+    }
+}
+
+pub fn HttpCache.new(is_shared: bool, max_entries: u64, max_total_bytes: u64) -> HttpCache fails { Error } {
+    if max_entries == 0 || max_total_bytes == 0 {
+        fail .InvalidConfig("HttpCache max_entries and max_total_bytes must be > 0")
+    }
+    HttpCache {
+        is_shared: is_shared
+        max_entries: max_entries
+        max_total_bytes: max_total_bytes
+        total_bytes: 0
+        total_variants: 0
+        entries: Map.new<str, Vec<CachedResponse>>()
+        order: []
+        order_head: 0
+    }
+}
+
+pub fn HttpCache.len(c: HttpCache) -> u64 {
+    c.total_variants
+}
+
+pub fn HttpCache.total_bytes(c: HttpCache) -> u64 {
+    c.total_bytes
+}
+
+/// Compact dead keys out of `c.order` whenever queue length exceeds `2 * max_entries`
+/// (bounds FIFO bookkeeping memory even under explicit `store` + `remove` churn without eviction).
+priv fn compact_order_if_needed(mut c: HttpCache) {
+    if c.order.len() <= c.max_entries * 2 {
+        return
+    }
+    let compacted: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in c.order_head..c.order.len() {
+        let k = c.order[i]
+        if c.entries.lookup(k) is .Some(_) && !seen.contains(k) {
+            seen.insert(k.clone())
+            compacted.push(k.clone())
+        }
+    }
+    c.order = compacted
+    c.order_head = 0
+}
+
+/// Remove all variants for `key` and reclaim logical byte accounting.
+pub fn HttpCache.remove(mut c: HttpCache, key: str) -> bool {
+    let .Some(variants) = c.entries.lookup(key) else { return false }
+    for v in variants {
+        if c.total_bytes >= v.logical_bytes {
+            c.total_bytes -= v.logical_bytes
+        } else {
+            c.total_bytes = 0
+        }
+        if c.total_variants > 0 {
+            c.total_variants -= 1
+        }
+    }
+    c.entries.remove(key)
+    compact_order_if_needed(mut c)
+    true
+}
+
+/// Amortized O(1) eviction of the oldest live primary key in the FIFO queue.
+priv fn evict_oldest_key(mut c: HttpCache) -> bool {
+    while c.order_head < c.order.len() {
+        let victim = c.order[c.order_head].clone()
+        c.order_head += 1
+        // Compact queue only when head passes max_entries (amortized O(1)).
+        if c.order_head >= c.max_entries && c.order_head * 2 >= c.order.len() {
+            let compacted: Vec<str> = []
+            for i in c.order_head..c.order.len() {
+                compacted.push(c.order[i].clone())
+            }
+            c.order = compacted
+            c.order_head = 0
+        }
+        if c.remove(victim) {
+            return true
+        }
+    }
+    c.order = []
+    c.order_head = 0
+    false
+}
+
+/// Capture all values of `lower_name` from `hdrs`, returning `.None` if absent vs `.Some(vals)` if present.
+priv fn capture_header_values(hdrs: [Header], lower_name: str) -> Option<Vec<str>> {
+    let vals: Vec<str> = []
+    let found = false
+    for h in hdrs {
+        if to_ascii_lower(h.name) == lower_name {
+            found = true
+            vals.push(h.value.trim().clone())
+        }
+    }
+    if found { .Some(vals) } else { .None }
+}
+
+priv fn has_header_ci(hdrs: [Header], lower_name: str) -> bool {
+    for h in hdrs {
+        if to_ascii_lower(h.name) == lower_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Quote-aware RFC 9110 weak ETag comparison for `If-None-Match` (handles commas inside quoted ETags).
+priv fn etag_weak_match(if_none_match: str, etag: Option<str>) -> bool {
+    let parts_res = try { split_quoted_csv(if_none_match)? }
+    let .Ok(parts) = parts_res else { return false }
+    for p in parts {
+        let t = p.trim()
+        if t == "*" {
+            return true
+        }
+        if etag is .Some(e) {
+            let norm_e = if e.starts_with("W/") { e[2..e.len()].clone() } else { e.clone() }
+            let norm_t = if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
+            if norm_t == norm_e && norm_e.starts_with("\"") && norm_e.ends_with("\"") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_logical_bytes(key: str, content_type: str, etag: Option<str>, vary_slots: [VarySlot], body_len: u64) -> u64 {
+    let total = key.len() + content_type.len() + body_len
+    if etag is .Some(et) {
+        total += et.len()
+    }
+    for vs in vary_slots {
+        total += vs.lower_name.len() + VARY_ITEM_OVERHEAD_BYTES
+        if vs.values is .Some(vals) {
+            for v in vals {
+                total += v.len() + VARY_ITEM_OVERHEAD_BYTES
+            }
+        }
+    }
+    total
+}
+
+/// Attempt to store a complete `GET` response according to conservative RFC 9111 rules.
+/// - Rejects non-GET methods and `206 Partial Content`.
+/// - Shared cache refuses responses to requests carrying `Authorization` or `Cookie` unless `public` is set.
+/// - Refuses malformed/ambiguous `Cache-Control`, `no-store`, `no-cache`, `Vary: *`, or oversized entries.
+pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
+    if req.method != "GET" {
+        return false
+    }
+    if req.key.is_empty() || req.key.len() > MAX_CACHE_KEY_BYTES {
+        return false
+    }
+    if req.content_type.len() > 256 {
+        return false
+    }
+    if !is_cacheable_status(req.status) {
+        return false
+    }
+
+    let cc = parse_cache_control(req.cache_control)
+    if cc.has_invalid_or_unsupported || cc.no_store || cc.no_cache {
+        return false
+    }
+    if c.is_shared && cc.is_private {
+        return false
+    }
+
+    // C01: RFC 9111 §3.2 — shared caches MUST NOT store authenticated/cookie-personalized responses
+    // unless explicitly marked `public`.
+    if c.is_shared {
+        let has_auth = has_header_ci(req.request_headers.view_of(), "authorization")
+        let has_cookie = has_header_ci(req.request_headers.view_of(), "cookie")
+        if (has_auth || has_cookie) && !cc.is_public {
+            return false
+        }
+    }
+
+    let lifetime: Option<u64> = if c.is_shared && cc.s_maxage is .Some(sm) {
+        .Some(sm)
+    } else {
+        cc.max_age
+    }
+    let .Some(ttl) = lifetime else { return false }
+    if ttl == 0 || ttl > MAX_TTL_SECS || req.initial_age_secs >= ttl {
+        return false
+    }
+
+    // Deduplicate and capture Vary slots (preserving absent vs empty header distinction, bounded value count).
+    let vary_slots: Vec<VarySlot> = []
+    let seen_vary = Set.new<str>()
+    let total_vary_values: u64 = 0
+    if req.vary is .Some(v) {
+        let vnames = v.split(",")
+        for vn in vnames {
+            let low = to_ascii_lower(vn.trim())
+            if low == "*" {
+                return false
+            }
+            if !low.is_empty() && !seen_vary.contains(low) {
+                if vary_slots.len() >= MAX_VARY_HEADERS {
+                    return false
+                }
+                let ok_name = try { validate_header_name(low)? }
+                if ok_name is .Err(_) {
+                    return false
+                }
+                let vals = capture_header_values(req.request_headers.view_of(), low)
+                if vals is .Some(vs_list) {
+                    total_vary_values += vs_list.len()
+                    if total_vary_values > MAX_VARY_VALUES_PER_ENTRY {
+                        return false
+                    }
+                }
+                seen_vary.insert(low.clone())
+                vary_slots.push(VarySlot {
+                    lower_name: low.clone()
+                    values: vals
+                })
+            }
+        }
+    }
+
+    let logical_bytes = compute_logical_bytes(req.key, req.content_type, req.etag, vary_slots.view_of(), req.body.len())
+    if logical_bytes > c.max_total_bytes {
+        return false
+    }
+
+    let entry = CachedResponse {
+        status: req.status
+        content_type: req.content_type.clone()
+        etag: req.etag.clone()
+        vary_slots: vary_slots
+        body: req.body.clone()
+        stored_at_secs: req.now_secs
+        initial_age_secs: req.initial_age_secs
+        ttl_secs: ttl
+        logical_bytes: logical_bytes
+    }
+
+    // Subtract replaced matching Vary variant BEFORE checking capacity/eviction (avoids spurious eviction).
+    let existing_variants = c.entries.lookup(req.key) ?? []
+    let is_new_key = existing_variants.is_empty()
+    let kept: Vec<CachedResponse> = []
+    for existing in existing_variants {
+        if existing.vary_slots == entry.vary_slots {
+            if c.total_bytes >= existing.logical_bytes { c.total_bytes -= existing.logical_bytes }
+            if c.total_variants > 0 { c.total_variants -= 1 }
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    if kept.len() >= MAX_VARIANTS_PER_KEY {
+        let dropped = kept[0].clone()
+        if c.total_bytes >= dropped.logical_bytes { c.total_bytes -= dropped.logical_bytes }
+        if c.total_variants > 0 { c.total_variants -= 1 }
+        let trimmed: Vec<CachedResponse> = []
+        for i in 1..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        kept = trimmed
+    }
+    if !is_new_key {
+        if kept.is_empty() {
+            c.entries.remove(req.key)
+            is_new_key = true
+        } else {
+            c.entries.insert(req.key.clone(), kept.clone())
+        }
+    }
+
+    // Evict oldest primary keys using overflow-safe subtraction until capacity fits.
+    while c.total_variants >= c.max_entries || logical_bytes > c.max_total_bytes - c.total_bytes {
+        if !evict_oldest_key(mut c) {
+            return false
+        }
+    }
+
+    let final_variants = c.entries.lookup(req.key) ?? []
+    let push_order = final_variants.is_empty()
+    final_variants.push(entry)
+    c.total_bytes += logical_bytes
+    c.total_variants += 1
+    c.entries.insert(req.key.clone(), final_variants)
+    if push_order {
+        c.order.push(req.key.clone())
+        compact_order_if_needed(mut c)
+    }
+    true
+}
+
+/// Look up a fresh complete `GET` response for `key`, matching all `Vary` slots (absent vs empty),
+/// computing total `Age` (`initial_age_secs + residence`), and evaluating `If-None-Match` (`304`).
+pub fn HttpCache.lookup(
+    c: HttpCache,
+    method: str,
+    key: str,
+    request_headers: [Header],
+    if_none_match: Option<str>,
+    now_secs: i64,
+) -> CacheLookup {
+    if method != "GET" {
+        return .Miss
+    }
+    let .Some(variants) = c.entries.lookup(key) else { return .Miss }
+
+    for entry in variants {
+        let vary_ok = for vs in entry.vary_slots {
+            if capture_header_values(request_headers, vs.lower_name) != vs.values {
+                break false
+            }
+        } else { true }
+        if !vary_ok {
+            continue
+        }
+
+        // Compute residence + initial age safely without signed overflow; skip stale variants.
+        if now_secs < entry.stored_at_secs {
+            continue
+        }
+        let remaining_ttl = if entry.ttl_secs > entry.initial_age_secs {
+            entry.ttl_secs - entry.initial_age_secs
+        } else {
+            0
+        }
+        if is_expired_at(entry.stored_at_secs, now_secs, remaining_ttl) {
+            continue
+        }
+        let residence = (now_secs - entry.stored_at_secs).to_u64()
+        let total_age = entry.initial_age_secs + residence
+
+        if if_none_match is .Some(inm) {
+            if etag_weak_match(inm, entry.etag) {
+                let et_out = match entry.etag {
+                    .Some(e) => e.clone()
+                    .None => ""
+                }
+                return .NotModified { etag: et_out, age_secs: total_age }
+            }
+        }
+        return .Hit { response: entry.clone(), age_secs: total_age }
+    }
+    .Miss
+}

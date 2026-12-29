@@ -1,0 +1,347 @@
+namespace mw
+
+priv fn parse_origin_port(raw: str) -> u64 fails { Error } {
+    if raw.is_empty() || raw.len() > 5 {
+        fail .InvalidOrigin("origin port must be 1..=5 ASCII digits")
+    }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidOrigin("origin port must contain only ASCII digits")
+        }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    if val == 0 || val > 65535 {
+        fail .InvalidOrigin("origin port must be in 1..=65535")
+    }
+    val
+}
+
+/// Validate a serialized HTTP `Origin` (`https://host[:port]` or `http://host[:port]`).
+/// Enforces strict hostname / IPv4 / bracketed-IPv6 authority grammar and numeric port range.
+pub fn validate_origin(origin: str) fails { Error } {
+    if origin.is_empty() || origin.len() > 256 {
+        fail .InvalidOrigin("origin must be 1..=256 bytes")
+    }
+    validate_header_value(origin)?
+    if !(origin.starts_with("https://") || origin.starts_with("http://")) {
+        fail .InvalidOrigin("origin must start with 'https://' or 'http://'")
+    }
+    let start: u64 = if origin.starts_with("https://") { 8 } else { 7 }
+    if start >= origin.len() {
+        fail .InvalidOrigin("origin host must not be empty")
+    }
+    let auth = origin[start..origin.len()].clone()
+    for i in 0..auth.len() {
+        let b = auth.byte(i)
+        if b == 47 || b == 63 || b == 35 || b == 64 || b <= 32 || b == 127 {
+            fail .InvalidOrigin("origin must not contain path '/', query '?', fragment '#', '@', or whitespace")
+        }
+    }
+
+    if auth.starts_with("[") {
+        let close_idx: Option<u64> = .None
+        let colons: u64 = 0
+        for i in 1..auth.len() {
+            let b = auth.byte(i)
+            if b == 93 { close_idx = .Some(i); break }
+            if b == 58 { colons += 1 }
+            let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) || b == 58 || b == 46
+            if !ok { fail .InvalidOrigin("invalid IPv6 origin host") }
+        }
+        let .Some(ci) = close_idx else { fail .InvalidOrigin("unclosed '[' in origin") }
+        if ci <= 2 || colons < 2 { fail .InvalidOrigin("invalid IPv6 literal in origin") }
+        if ci + 1 < auth.len() {
+            if auth.byte(ci + 1) != 58 { fail .InvalidOrigin("expected ':port' after ']' in origin") }
+            let _ = parse_origin_port(auth[(ci + 2)..auth.len()].clone())?
+        }
+        return
+    }
+
+    let colon_idx: Option<u64> = .None
+    for i in 0..auth.len() {
+        if auth.byte(i) == 58 {
+            if colon_idx is .Some(_) { fail .InvalidOrigin("multiple ':' in origin authority") }
+            colon_idx = .Some(i)
+        }
+    }
+    let host = match colon_idx {
+        .Some(ci) => {
+            let _ = parse_origin_port(auth[(ci + 1)..auth.len()].clone())?
+            auth[0..ci].clone()
+        }
+        .None => auth
+    }
+    if host.is_empty() {
+        fail .InvalidOrigin("origin host must not be empty")
+    }
+    let label_len: u64 = 0
+    let prev_dash = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let is_alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        let is_dash = b == 45
+        let is_dot = b == 46
+        if !(is_alnum || is_dash || is_dot) {
+            fail .InvalidOrigin("invalid character in origin hostname")
+        }
+        if is_dot {
+            if label_len == 0 || prev_dash || i + 1 == host.len() {
+                fail .InvalidOrigin("invalid DNS label in origin hostname")
+            }
+            label_len = 0
+            prev_dash = false
+        } else {
+            if is_dash && label_len == 0 {
+                fail .InvalidOrigin("DNS label must not start with '-'")
+            }
+            label_len += 1
+            if label_len > 63 {
+                fail .InvalidOrigin("DNS label exceeds 63 bytes")
+            }
+            prev_dash = is_dash
+        }
+    }
+    if prev_dash {
+        fail .InvalidOrigin("DNS label must not end with '-'")
+    }
+}
+
+/// Production HTTP security headers policy.
+@derive(Eq, Show)
+pub struct SecurityHeaders {
+    pub hsts_max_age_secs: Option<u64>,
+    pub hsts_include_subdomains: bool,
+    pub hsts_preload: bool,
+    pub content_type_nosniff: bool,
+    pub frame_options: Option<str>,
+    pub referrer_policy: Option<str>,
+    pub permissions_policy: Option<str>,
+    pub content_security_policy: Option<str>,
+}
+
+/// Recommended baseline security headers (HSTS 1 year + nosniff + DENY framing + strict referrer + permissions;
+/// `content_security_policy` is opt-in because CSP policies are application-specific).
+pub fn SecurityHeaders.strict() -> SecurityHeaders {
+    SecurityHeaders {
+        hsts_max_age_secs: .Some(31_536_000)
+        hsts_include_subdomains: true
+        hsts_preload: false
+        content_type_nosniff: true
+        frame_options: .Some("DENY")
+        referrer_policy: .Some("strict-origin-when-cross-origin")
+        permissions_policy: .Some("geolocation=(), microphone=(), camera=()")
+        content_security_policy: .None
+    }
+}
+
+/// Materialize validated HTTP security headers.
+pub fn SecurityHeaders.to_headers(s: SecurityHeaders) -> Vec<Header> fails { Error } {
+    let out: Vec<Header> = []
+    if s.hsts_max_age_secs is .Some(secs) {
+        let v = "max-age=$secs"
+        if s.hsts_include_subdomains { v.push("; includeSubDomains") }
+        if s.hsts_preload { v.push("; preload") }
+        out.push(Header { name: "Strict-Transport-Security", value: v })
+    }
+    if s.content_type_nosniff {
+        out.push(Header { name: "X-Content-Type-Options", value: "nosniff" })
+    }
+    if s.frame_options is .Some(fo) {
+        validate_header_value(fo)?
+        out.push(Header { name: "X-Frame-Options", value: fo.clone() })
+    }
+    if s.referrer_policy is .Some(rp) {
+        validate_header_value(rp)?
+        out.push(Header { name: "Referrer-Policy", value: rp.clone() })
+    }
+    if s.permissions_policy is .Some(pp) {
+        validate_header_value(pp)?
+        out.push(Header { name: "Permissions-Policy", value: pp.clone() })
+    }
+    if s.content_security_policy is .Some(csp) {
+        validate_header_value(csp)?
+        out.push(Header { name: "Content-Security-Policy", value: csp.clone() })
+    }
+    out
+}
+
+/// Strict CORS policy. Forbids `allow_any_origin + allow_credentials` at construction,
+/// validates preflight methods AND `Access-Control-Request-Headers` case-insensitively.
+@derive(Eq, Show)
+pub struct CorsPolicy {
+    priv allow_any_origin: bool,
+    priv allowed_origins: Vec<str>,
+    priv allowed_methods: Vec<str>,
+    priv allowed_headers: Vec<str>,
+    priv allowed_headers_lower: Vec<str>,
+    priv expose_headers: Vec<str>,
+    priv allow_credentials: bool,
+    priv max_age_secs: Option<u64>,
+}
+
+/// Configuration input for `CorsPolicy.new`.
+@derive(Eq, Show)
+pub struct CorsConfig {
+    pub allow_any_origin: bool,
+    pub allowed_origins: Vec<str>,
+    pub allowed_methods: Vec<str>,
+    pub allowed_headers: Vec<str>,
+    pub expose_headers: Vec<str>,
+    pub allow_credentials: bool,
+    pub max_age_secs: Option<u64>,
+}
+
+priv fn join_csv(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    out
+}
+
+pub fn CorsPolicy.new(cfg: CorsConfig) -> CorsPolicy fails { Error } {
+    if cfg.allow_any_origin && cfg.allow_credentials {
+        fail .InvalidConfig("CORS allow_any_origin (*) cannot be combined with allow_credentials = true")
+    }
+    for orig in cfg.allowed_origins {
+        validate_origin(orig)?
+    }
+    for m in cfg.allowed_methods {
+        validate_http_token("CORS method", m, 32)?
+    }
+    let lower_hdrs: Vec<str> = []
+    for h in cfg.allowed_headers {
+        validate_header_name(h)?
+        lower_hdrs.push(to_ascii_lower(h))
+    }
+    for h in cfg.expose_headers {
+        validate_header_name(h)?
+    }
+    if join_csv(cfg.allowed_methods.view_of()).len() > 2048
+        || join_csv(cfg.allowed_headers.view_of()).len() > 4096
+        || join_csv(cfg.expose_headers.view_of()).len() > 4096
+    {
+        fail .InvalidConfig("serialized CORS header list exceeds maximum length")
+    }
+    CorsPolicy {
+        allow_any_origin: cfg.allow_any_origin
+        allowed_origins: cfg.allowed_origins.clone()
+        allowed_methods: cfg.allowed_methods.clone()
+        allowed_headers: cfg.allowed_headers.clone()
+        allowed_headers_lower: lower_hdrs
+        expose_headers: cfg.expose_headers.clone()
+        allow_credentials: cfg.allow_credentials
+        max_age_secs: cfg.max_age_secs
+    }
+}
+
+/// Outcome of evaluating a CORS request or preflight.
+@derive(Eq, Show)
+pub enum CorsOutcome {
+    /// Not a CORS request (no `Origin` header); continue normally.
+    NotCors,
+    /// Valid preflight (`OPTIONS`); caller should reply `204 No Content` with these headers.
+    PreflightOk(Vec<Header>),
+    /// Normal CORS request allowed; append these headers to the response.
+    Allowed(Vec<Header>),
+    /// Origin, requested method, or requested headers rejected; do not emit `Access-Control-Allow-Origin`.
+    Rejected(str),
+}
+
+/// Evaluate CORS headers for an incoming request.
+/// For `OPTIONS` preflights, validates `request_method` AND every header in `request_headers`
+/// (`Access-Control-Request-Headers`, case-insensitive) against the configured allowlists.
+pub fn CorsPolicy.evaluate(
+    p: CorsPolicy,
+    method: str,
+    origin: Option<str>,
+    request_method: Option<str>,
+    request_headers: [str] = [],
+) -> CorsOutcome {
+    let .Some(orig) = origin else { return .NotCors }
+    let orig_ok = try { validate_origin(orig)? }
+    if orig_ok is .Err(_) {
+        return .Rejected("invalid Origin header")
+    }
+
+    let allow_val = ""
+    if p.allow_any_origin {
+        allow_val = "*"
+    } else {
+        let matched = for a in p.allowed_origins {
+            if a == orig {
+                break true
+            }
+        } else { false }
+        if !matched {
+            return .Rejected("origin not allowed")
+        }
+        allow_val = orig.clone()
+    }
+
+    if method == "OPTIONS" {
+        if request_method is .Some(rm) {
+            let m_ok = for am in p.allowed_methods {
+                if am == rm {
+                    break true
+                }
+            } else { false }
+            if !m_ok {
+                return .Rejected("preflight method not allowed")
+            }
+            if request_headers.len() > 64 {
+                return .Rejected("too many Access-Control-Request-Headers")
+            }
+            for rh in request_headers {
+                let rh_trim = rh.trim()
+                if rh_trim.is_empty() { continue }
+                let h_valid = try { validate_header_name(rh_trim)? }
+                if h_valid is .Err(_) {
+                    return .Rejected("invalid header name in Access-Control-Request-Headers")
+                }
+                let low_rh = to_ascii_lower(rh_trim)
+                let h_ok = for ah in p.allowed_headers_lower {
+                    if ah == low_rh {
+                        break true
+                    }
+                } else { false }
+                if !h_ok {
+                    return .Rejected("requested header not allowed")
+                }
+            }
+
+            let hdrs: Vec<Header> = [
+                Header { name: "Access-Control-Allow-Origin", value: allow_val },
+                Header { name: "Vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" },
+            ]
+            if p.allow_credentials {
+                hdrs.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+            }
+            if !p.allowed_methods.is_empty() {
+                hdrs.push(Header { name: "Access-Control-Allow-Methods", value: join_csv(p.allowed_methods.view_of()) })
+            }
+            if !p.allowed_headers.is_empty() {
+                hdrs.push(Header { name: "Access-Control-Allow-Headers", value: join_csv(p.allowed_headers.view_of()) })
+            }
+            if p.max_age_secs is .Some(ma) {
+                hdrs.push(Header { name: "Access-Control-Max-Age", value: "$ma" })
+            }
+            return .PreflightOk(hdrs)
+        }
+    }
+
+    let hdrs: Vec<Header> = [
+        Header { name: "Access-Control-Allow-Origin", value: allow_val },
+        Header { name: "Vary", value: "Origin" },
+    ]
+    if p.allow_credentials {
+        hdrs.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+    }
+    if !p.expose_headers.is_empty() {
+        hdrs.push(Header { name: "Access-Control-Expose-Headers", value: join_csv(p.expose_headers.view_of()) })
+    }
+    .Allowed(hdrs)
+}

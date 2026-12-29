@@ -1,0 +1,321 @@
+namespace mw
+
+/// Maximum encoded session cookie length (RFC 6265 browser limit: 4096 bytes).
+pub const MAX_SESSION_COOKIE_BYTES: u64 = 4096
+/// Maximum plaintext session payload length (2048 bytes).
+pub const MAX_SESSION_PAYLOAD_BYTES: u64 = 2048
+/// Maximum clock skew tolerated for future `issued_at` timestamps (60 seconds).
+pub const MAX_CLOCK_SKEW_SECS: i64 = 60
+/// Maximum rotated previous keys retained in a keyring.
+pub const MAX_PREVIOUS_KEYS: u64 = 16
+
+/// Cookie `SameSite` attribute.
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+pub fn SameSite.as_str(s: SameSite) -> str {
+    match s {
+        .Strict => "Strict"
+        .Lax => "Lax"
+        .None => "None"
+    }
+}
+
+/// Keyed AES-256-GCM session encryption key with a 1-byte `key_id` for seamless key rotation.
+/// Distinct from `CsrfKey` to prevent accidental cross-purpose key reuse.
+@derive(Copy, Eq)
+pub struct SessionKey {
+    pub key_id: u8,
+    priv raw: [u8; 32],
+}
+
+pub fn SessionKey.new(key_id: u8, raw: [u8; 32]) -> SessionKey {
+    SessionKey { key_id: key_id, raw: raw }
+}
+
+impl std.Show for SessionKey {
+    fn show(k: SessionKey, mut out: str) {
+        out.push("SessionKey { key_id: ${k.key_id}, raw: [REDACTED] }")
+    }
+}
+
+/// Opaque sealed session cookie value returned by `SessionCipher.seal` and consumed by
+/// `SessionCipher.set_cookie_header` (prevents arbitrary cookie attribute injection by construction).
+@derive(Eq)
+pub struct SealedSessionToken {
+    priv value: str,
+}
+
+pub fn SealedSessionToken.as_str(t: SealedSessionToken) -> str {
+    t.value.clone()
+}
+
+impl std.Show for SealedSessionToken {
+    fn show(t: SealedSessionToken, mut out: str) {
+        out.push("SealedSessionToken { len: ${t.value.len()}, value: [REDACTED] }")
+    }
+}
+
+/// Session cookie configuration.
+@derive(Eq, Show)
+pub struct SessionConfig {
+    pub cookie_name: str,
+    pub path: str,
+    pub max_age_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub same_site: SameSite,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+pub fn SessionConfig.secure_default(cookie_name: str) -> SessionConfig {
+    SessionConfig {
+        cookie_name: cookie_name.clone()
+        path: "/"
+        max_age_secs: 86_400
+        idle_timeout_secs: 3600
+        same_site: .Lax
+        secure: true
+        http_only: true
+    }
+}
+
+/// Decrypted and verified session payload (redacted `Show` avoids leaking user session data).
+@derive(Eq)
+pub struct SessionData {
+    pub issued_at: i64,
+    pub last_seen_at: i64,
+    pub payload: str,
+    pub key_id: u8,
+    /// True if decrypted using a rotated previous key (caller should re-seal with active key,
+    /// preserving `issued_at`!).
+    pub needs_rotation: bool,
+}
+
+impl std.Show for SessionData {
+    fn show(d: SessionData, mut out: str) {
+        out.push("SessionData { issued_at: ${d.issued_at}, last_seen_at: ${d.last_seen_at}, key_id: ${d.key_id}, payload_len: ${d.payload.len()}, needs_rotation: ${d.needs_rotation} }")
+    }
+}
+
+/// AES-256-GCM authenticated encrypted cookie session cipher with key rotation (`caps: []`).
+@derive(Eq)
+pub struct SessionCipher {
+    priv cfg: SessionConfig,
+    priv active: SessionKey,
+    priv previous: Vec<SessionKey>,
+}
+
+impl std.Show for SessionCipher {
+    fn show(c: SessionCipher, mut out: str) {
+        out.push("SessionCipher { cookie_name: \"${c.cfg.cookie_name}\", active_key_id: ${c.active.key_id}, previous_keys: ${c.previous.len()} }")
+    }
+}
+
+priv fn validate_cookie_path(path: str) fails { Error } {
+    if path.is_empty() || !path.starts_with("/") || path.len() > 256 {
+        fail .InvalidCookie("cookie path must start with '/' and be <= 256 bytes")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b >= 127 || b == 59 {
+            fail .InvalidCookie("cookie path contains forbidden character")
+        }
+    }
+}
+
+pub fn SessionCipher.new(
+    cfg: SessionConfig,
+    active: SessionKey,
+    previous: Vec<SessionKey> = [],
+) -> SessionCipher fails { Error } {
+    validate_http_token("cookie_name", cfg.cookie_name, 128) catch {
+        _ => fail .InvalidCookie("cookie_name must be a valid RFC 6265 token (1..=128 bytes)")
+    }
+    validate_cookie_path(cfg.path)?
+
+    // Enforce RFC 6265bis cookie prefix invariants (case-insensitive).
+    let low_name = to_ascii_lower(cfg.cookie_name)
+    if low_name.starts_with("__host-") {
+        if !cfg.secure || cfg.path != "/" {
+            fail .InvalidCookie("__Host- cookie requires secure = true and path = '/'")
+        }
+    } else if low_name.starts_with("__secure-") {
+        if !cfg.secure {
+            fail .InvalidCookie("__Secure- cookie requires secure = true")
+        }
+    }
+
+    if cfg.max_age_secs == 0 || cfg.max_age_secs > MAX_TTL_SECS {
+        fail .InvalidConfig("max_age_secs must be in 1..=$MAX_TTL_SECS")
+    }
+    if cfg.idle_timeout_secs == 0 || cfg.idle_timeout_secs > cfg.max_age_secs {
+        fail .InvalidConfig("idle_timeout_secs must be in 1..=max_age_secs")
+    }
+    if cfg.same_site == .None && !cfg.secure {
+        fail .InvalidConfig("SameSite=None requires secure = true")
+    }
+    if previous.len() > MAX_PREVIOUS_KEYS {
+        fail .InvalidConfig("previous key count exceeds MAX_PREVIOUS_KEYS ($MAX_PREVIOUS_KEYS)")
+    }
+
+    // Enforce globally unique key IDs across active + previous keys.
+    let seen = Set.new<u8>()
+    seen.insert(active.key_id)
+    for pk in previous {
+        if seen.contains(pk.key_id) {
+            fail .InvalidConfig("duplicate session key_id ${pk.key_id}")
+        }
+        seen.insert(pk.key_id)
+    }
+
+    SessionCipher { cfg: cfg.clone(), active: active, previous: previous.clone() }
+}
+
+priv fn build_session_aad(cookie_name: str, key_id: u8) -> Vec<u8> {
+    std.bytes.of_str("blood-mw:session:v1:${cookie_name}:${key_id}")
+}
+
+/// Seal `payload` into a versioned AES-256-GCM cookie value (`v1.<kid>.<nonce_b64>.<ct_b64>`).
+/// Caller MUST supply a fresh, unique 12-byte random `nonce` per encryption under a given key.
+pub fn SessionCipher.seal(
+    c: SessionCipher,
+    payload: str,
+    nonce: [u8; 12],
+    issued_at: i64,
+    last_seen_at: i64,
+) -> SealedSessionToken fails { Error } {
+    if payload.len() > MAX_SESSION_PAYLOAD_BYTES {
+        fail .InvalidCookie("session payload exceeds MAX_SESSION_PAYLOAD_BYTES ($MAX_SESSION_PAYLOAD_BYTES)")
+    }
+    if last_seen_at < issued_at {
+        fail .InvalidConfig("last_seen_at must be >= issued_at")
+    }
+    let plain = "${issued_at}:${last_seen_at}:${payload}"
+    let plain_bytes = std.bytes.of_str(plain)
+    let aad = build_session_aad(c.cfg.cookie_name, c.active.key_id)
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(c.active.raw, nonce, aad.view_of(), plain_bytes.view_of(), mut sealed) catch {
+        _ => fail .InvalidCookie("AES-GCM seal failed")
+    }
+    let nonce_b64 = std.enc.base64_str(nonce, .UrlNoPad)
+    let ct_b64 = std.enc.base64_str(sealed.view_of(), .UrlNoPad)
+    let token = "v1.${c.active.key_id}.${nonce_b64}.${ct_b64}"
+    if token.len() > MAX_SESSION_COOKIE_BYTES {
+        fail .InvalidCookie("encoded session cookie exceeds MAX_SESSION_COOKIE_BYTES")
+    }
+    SealedSessionToken { value: token }
+}
+
+/// Format a complete `Set-Cookie` header for an opaque `SealedSessionToken`.
+pub fn SessionCipher.set_cookie_header(c: SessionCipher, token: SealedSessionToken) -> Header fails { Error } {
+    let out = "${c.cfg.cookie_name}=${token.value}; Path=${c.cfg.path}; Max-Age=${c.cfg.max_age_secs}; SameSite=${c.cfg.same_site.as_str()}"
+    if c.cfg.http_only {
+        out.push("; HttpOnly")
+    }
+    if c.cfg.secure {
+        out.push("; Secure")
+    }
+    if out.len() > MAX_SESSION_COOKIE_BYTES {
+        fail .InvalidCookie("serialized Set-Cookie header exceeds MAX_SESSION_COOKIE_BYTES")
+    }
+    Header { name: "Set-Cookie", value: out }
+}
+
+/// Format a `Set-Cookie` header that expires/clears the session cookie immediately.
+pub fn SessionCipher.clear_cookie_header(c: SessionCipher) -> Header {
+    let out = "${c.cfg.cookie_name}=; Path=${c.cfg.path}; Max-Age=0; SameSite=${c.cfg.same_site.as_str()}"
+    if c.cfg.http_only {
+        out.push("; HttpOnly")
+    }
+    if c.cfg.secure {
+        out.push("; Secure")
+    }
+    Header { name: "Set-Cookie", value: out }
+}
+
+/// Decrypt, authenticate (AES-256-GCM + AAD), and verify expiry/idle timeouts (`age >= lifetime` expires).
+pub fn SessionCipher.open(c: SessionCipher, token: str, now_secs: i64) -> SessionData fails { Error } {
+    if token.is_empty() || token.len() > MAX_SESSION_COOKIE_BYTES {
+        fail .InvalidCookie("session token empty or exceeds max length")
+    }
+    let parts = token.split(".")
+    if parts.len() != 4 || parts[0] != "v1" {
+        fail .Tampered
+    }
+    let kid_u64 = parse_u64_strict(parts[1]) catch { _ => fail .Tampered }
+    if kid_u64 > 255 || parts[1] != "$kid_u64" {
+        fail .Tampered
+    }
+    let kid = kid_u64.to_u8()
+
+    if parts[2].len() != 16 {
+        fail .Tampered
+    }
+    let nonce_vec = std.enc.base64_decode_vec(parts[2], .UrlNoPad) catch { _ => fail .Tampered }
+    if nonce_vec.len() != 12 {
+        fail .Tampered
+    }
+    let ct_vec = std.enc.base64_decode_vec(parts[3], .UrlNoPad) catch { _ => fail .Tampered }
+
+    let key_raw: Option<[u8; 32]> = .None
+    let needs_rotation = false
+    if c.active.key_id == kid {
+        key_raw = .Some(c.active.raw)
+    } else {
+        for pk in c.previous {
+            if pk.key_id == kid {
+                key_raw = .Some(pk.raw)
+                needs_rotation = true
+                break
+            }
+        }
+    }
+    let .Some(raw_key) = key_raw else { fail .Tampered }
+
+    let aad = build_session_aad(c.cfg.cookie_name, kid)
+    let plain_bytes = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(raw_key, nonce_vec.view_of(), aad.view_of(), ct_vec.view_of(), mut plain_bytes) catch {
+        _ => fail .Tampered
+    }
+    let plain = plain_bytes.to_str() catch { _ => fail .Tampered }
+
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    for i in 0..plain.len() {
+        if plain.byte(i) == 58 {
+            if c1 is .None { c1 = .Some(i) }
+            else { c2 = .Some(i); break }
+        }
+    }
+    let .Some(i1) = c1 else { fail .Tampered }
+    let .Some(i2) = c2 else { fail .Tampered }
+
+    let issued_at = parse_i64_strict(plain[0..i1].clone()) catch { _ => fail .Tampered }
+    let last_seen_at = parse_i64_strict(plain[(i1 + 1)..i2].clone()) catch { _ => fail .Tampered }
+    let payload = plain[(i2 + 1)..plain.len()].clone()
+
+    if is_future_skewed(issued_at, now_secs, MAX_CLOCK_SKEW_SECS)
+        || is_future_skewed(last_seen_at, now_secs, MAX_CLOCK_SKEW_SECS)
+        || last_seen_at < issued_at
+    {
+        fail .Tampered
+    }
+    if is_expired_at(issued_at, now_secs, c.cfg.max_age_secs)
+        || is_expired_at(last_seen_at, now_secs, c.cfg.idle_timeout_secs)
+    {
+        fail .Expired
+    }
+
+    SessionData {
+        issued_at: issued_at
+        last_seen_at: last_seen_at
+        payload: payload
+        key_id: kid
+        needs_rotation: needs_rotation
+    }
+}

@@ -1,0 +1,198 @@
+namespace mw
+
+/// Default maximum distinct rate-limit keys tracked in memory.
+pub const DEFAULT_MAX_RATE_KEYS: u64 = 10_000
+/// Maximum idle slots probed per insertion when the key table is full (bounds worst-case CPU to O(1)).
+priv const EVICT_PROBE_BUDGET: u64 = 8
+
+/// Configuration for the Generic Cell Rate Algorithm (GCRA) rate limiter.
+@derive(Copy, Eq, Show)
+pub struct GcraConfig {
+    /// Sustained rate: requests allowed per `period_ms`.
+    pub rate: u64,
+    /// Period duration in milliseconds (e.g. `1000` for per-second, `60_000` for per-minute).
+    pub period_ms: u64,
+    /// Burst capacity (total unit tokens allowed in an instant burst, >= 1).
+    pub burst: u64,
+    /// Maximum distinct active keys tracked in memory. When all probed slots are active,
+    /// new keys are rejected fail-closed (never evicting active rate-limited keys or scanning O(N)).
+    pub max_keys: u64,
+}
+
+/// Outcome of a rate-limit check, ready to emit standard HTTP rate-limit headers.
+@derive(Copy, Eq, Show)
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    pub limit: u64,
+    /// Remaining unit tokens available right now (0..=limit).
+    pub remaining: u64,
+    /// Milliseconds until the next request would be allowed (`0` when allowed).
+    pub retry_after_ms: u64,
+    /// Milliseconds until the full burst capacity is restored.
+    pub reset_after_ms: u64,
+    /// True if denied because the key table is saturated with active keys.
+    pub saturated: bool,
+}
+
+/// Render standard HTTP rate-limit response headers (`X-RateLimit-*` and `Retry-After` when denied).
+pub fn RateLimitDecision.to_headers(d: RateLimitDecision) -> Vec<Header> {
+    let reset_secs = ceil_div(d.reset_after_ms, 1000)
+    let out: Vec<Header> = [
+        Header { name: "X-RateLimit-Limit", value: "${d.limit}" },
+        Header { name: "X-RateLimit-Remaining", value: "${d.remaining}" },
+        Header { name: "X-RateLimit-Reset", value: "$reset_secs" },
+    ]
+    if !d.allowed {
+        let retry_secs = if d.retry_after_ms == 0 { 1 } else { ceil_div(d.retry_after_ms, 1000) }
+        out.push(Header { name: "Retry-After", value: "$retry_secs" })
+    }
+    out
+}
+
+/// Bounded in-memory GCRA rate limiter (`caps: []`) with O(1) worst-case admission work.
+/// Uses conservative ceiling nanosecond intervals, monotonic clock clamping, fail-closed
+/// saturation, and redacted `Show` (never prints client keys).
+@derive(Eq)
+pub struct GcraLimiter {
+    priv cfg: GcraConfig,
+    priv emission_interval_ns: u64,
+    priv delay_tolerance_ns: u64,
+    priv tats: Map<str, u64>,
+    priv keys: Vec<str>,
+    priv probe_cursor: u64,
+    priv last_now_ns: u64,
+}
+
+impl std.Show for GcraLimiter {
+    fn show(l: GcraLimiter, mut out: str) {
+        out.push("GcraLimiter { key_count: ${l.tats.len()}, max_keys: ${l.cfg.max_keys}, burst: ${l.cfg.burst} }")
+    }
+}
+
+pub fn GcraLimiter.new(cfg: GcraConfig) -> GcraLimiter fails { Error } {
+    if cfg.rate == 0 || cfg.period_ms == 0 || cfg.burst == 0 {
+        fail .InvalidConfig("GcraConfig rate, period_ms, and burst must all be > 0")
+    }
+    if cfg.max_keys == 0 || cfg.max_keys > 1_000_000 {
+        fail .InvalidConfig("GcraConfig max_keys must be in 1..=1000000")
+    }
+    if cfg.period_ms > std.u64.MAX / 1_000_000 {
+        fail .Overflow("period_ms overflows nanoseconds")
+    }
+    let period_ns = cfg.period_ms * 1_000_000
+    // Conservative ceiling division ensures sustained rate never exceeds `cfg.rate / cfg.period_ms`.
+    let emission_ns = ceil_div(period_ns, cfg.rate)
+    if cfg.burst > std.u64.MAX / emission_ns {
+        fail .Overflow("burst * emission_interval overflows u64")
+    }
+    GcraLimiter {
+        cfg: cfg
+        emission_interval_ns: emission_ns
+        delay_tolerance_ns: emission_ns * cfg.burst
+        tats: Map.new<str, u64>()
+        keys: []
+        probe_cursor: 0
+        last_now_ns: 0
+    }
+}
+
+pub fn GcraLimiter.key_count(l: GcraLimiter) -> u64 {
+    l.tats.len()
+}
+
+/// O(1) bounded probe for one expired/idle slot (`tat <= eff_now`) to replace in place.
+/// Returns `true` if an idle slot was reclaimed and replaced with `new_key`.
+priv fn reclaim_one_idle_slot(mut l: GcraLimiter, new_key: str, eff_now: u64) -> bool {
+    let n = l.keys.len()
+    if n == 0 {
+        return false
+    }
+    let probes = if n < EVICT_PROBE_BUDGET { n } else { EVICT_PROBE_BUDGET }
+    for _ in 0..probes {
+        let idx = l.probe_cursor % n
+        l.probe_cursor = (idx + 1) % n
+        let cand = l.keys[idx]
+        let tat = l.tats.lookup(cand) ?? 0
+        if tat <= eff_now {
+            l.tats.remove(cand)
+            l.keys[idx] = new_key.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Check and consume `cost` unit tokens for `key` at monotonic timestamp `now_ns`.
+/// Rejects `cost == 0` or `cost > burst` with `Error.InvalidConfig`.
+pub fn GcraLimiter.check_n(mut l: GcraLimiter, key: str, cost: u64, now_ns: u64) -> RateLimitDecision fails { Error } {
+    if key.is_empty() || key.len() > 256 {
+        fail .InvalidConfig("rate limit key must be 1..=256 bytes")
+    }
+    if cost == 0 || cost > l.cfg.burst {
+        fail .InvalidConfig("rate limit cost must be in 1..=burst (${l.cfg.burst})")
+    }
+
+    // Clamp clock regressions so a backwards timestamp never inflates lockout or breaks expiry.
+    let eff_now = if now_ns >= l.last_now_ns { now_ns } else { l.last_now_ns }
+    l.last_now_ns = eff_now
+
+    let increment = l.emission_interval_ns * cost
+    let is_existing = l.tats.lookup(key) is .Some(_)
+    let tat = l.tats.lookup(key) ?? eff_now
+    let base = if tat > eff_now { tat } else { eff_now }
+    if base > std.u64.MAX - increment {
+        fail .Overflow("TAT addition overflows u64")
+    }
+    let new_tat = base + increment
+    let allow_at = if new_tat > l.delay_tolerance_ns { new_tat - l.delay_tolerance_ns } else { 0 }
+
+    if eff_now < allow_at {
+        let retry_ns = allow_at - eff_now
+        let reset_ns = if tat > eff_now { tat - eff_now } else { 0 }
+        let avail_ns = if l.delay_tolerance_ns > reset_ns { l.delay_tolerance_ns - reset_ns } else { 0 }
+        return RateLimitDecision {
+            allowed: false
+            limit: l.cfg.burst
+            remaining: avail_ns / l.emission_interval_ns
+            retry_after_ms: ceil_div(retry_ns, 1_000_000)
+            reset_after_ms: ceil_div(reset_ns, 1_000_000)
+            saturated: false
+        }
+    }
+
+    if !is_existing {
+        if l.tats.len() >= l.cfg.max_keys {
+            if !reclaim_one_idle_slot(mut l, key, eff_now) {
+                // Table is saturated with active rate-limited keys: fail closed in O(1) without
+                // evicting active debt or scanning O(N).
+                return RateLimitDecision {
+                    allowed: false
+                    limit: l.cfg.burst
+                    remaining: 0
+                    retry_after_ms: ceil_div(l.emission_interval_ns, 1_000_000)
+                    reset_after_ms: ceil_div(l.delay_tolerance_ns, 1_000_000)
+                    saturated: true
+                }
+            }
+        } else {
+            l.keys.push(key.clone())
+        }
+    }
+    l.tats.insert(key.clone(), new_tat)
+
+    let used_ns = if new_tat > eff_now { new_tat - eff_now } else { 0 }
+    let avail_ns = if l.delay_tolerance_ns > used_ns { l.delay_tolerance_ns - used_ns } else { 0 }
+    RateLimitDecision {
+        allowed: true
+        limit: l.cfg.burst
+        remaining: avail_ns / l.emission_interval_ns
+        retry_after_ms: 0
+        reset_after_ms: ceil_div(used_ns, 1_000_000)
+        saturated: false
+    }
+}
+
+/// Convenience check for `cost = 1`.
+pub fn GcraLimiter.check(mut l: GcraLimiter, key: str, now_ns: u64) -> RateLimitDecision fails { Error } {
+    l.check_n(key, 1, now_ns)?
+}
