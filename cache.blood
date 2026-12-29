@@ -226,6 +226,8 @@ pub struct VarySlot {
 pub struct CachedResponse {
     pub status: u16,
     pub content_type: str,
+    pub content_encoding: Option<str> = .None,
+    pub content_language: Option<str> = .None,
     pub etag: Option<str>,
     pub vary_slots: Vec<VarySlot>,
     pub body: Vec<u8>,
@@ -259,6 +261,8 @@ pub struct StoreRequest {
     pub key: str,
     pub status: u16,
     pub content_type: str,
+    pub content_encoding: Option<str> = .None,
+    pub content_language: Option<str> = .None,
     pub cache_control: str,
     pub etag: Option<str>,
     pub vary: Option<str>,
@@ -275,6 +279,12 @@ impl std.Show for StoreRequest {
     }
 }
 
+@derive(Eq)
+priv struct OrderEntry {
+    key: str,
+    gen: u64,
+}
+
 /// Bounded in-memory HTTP response cache for complete `GET` representations (`caps: []`).
 /// Enforces RFC 9111 shared-cache `Authorization`/`Cookie` restrictions, conservative quote-aware
 /// `Cache-Control`, multi-variant `Vary` matching (distinguishing absent vs empty headers),
@@ -287,7 +297,9 @@ pub struct HttpCache {
     priv total_bytes: u64,
     priv total_variants: u64,
     priv entries: Map<str, Vec<CachedResponse>>,
-    priv order: Vec<str>,
+    priv key_gen: Map<str, u64>,
+    priv next_gen: u64,
+    priv order: Vec<OrderEntry>,
     priv order_head: u64,
 }
 
@@ -308,6 +320,8 @@ pub fn HttpCache.new(is_shared: bool, max_entries: u64, max_total_bytes: u64) ->
         total_bytes: 0
         total_variants: 0
         entries: Map.new<str, Vec<CachedResponse>>()
+        key_gen: Map.new<str, u64>()
+        next_gen: 1
         order: []
         order_head: 0
     }
@@ -327,13 +341,11 @@ priv fn compact_order_if_needed(mut c: HttpCache) {
     if c.order.len() <= c.max_entries * 2 {
         return
     }
-    let compacted: Vec<str> = []
-    let seen = Set.new<str>()
+    let compacted: Vec<OrderEntry> = []
     for i in c.order_head..c.order.len() {
-        let k = c.order[i]
-        if c.entries.lookup(k) is .Some(_) && !seen.contains(k) {
-            seen.insert(k.clone())
-            compacted.push(k.clone())
+        let oe = c.order[i]
+        if c.key_gen.lookup(oe.key) == .Some(oe.gen) {
+            compacted.push(oe.clone())
         }
     }
     c.order = compacted
@@ -354,6 +366,7 @@ pub fn HttpCache.remove(mut c: HttpCache, key: str) -> bool {
         }
     }
     c.entries.remove(key)
+    c.key_gen.remove(key)
     compact_order_if_needed(mut c)
     true
 }
@@ -365,15 +378,17 @@ priv fn evict_oldest_key(mut c: HttpCache) -> bool {
         c.order_head += 1
         // Compact queue only when head passes max_entries (amortized O(1)).
         if c.order_head >= c.max_entries && c.order_head * 2 >= c.order.len() {
-            let compacted: Vec<str> = []
+            let compacted: Vec<OrderEntry> = []
             for i in c.order_head..c.order.len() {
                 compacted.push(c.order[i].clone())
             }
             c.order = compacted
             c.order_head = 0
         }
-        if c.remove(victim) {
-            return true
+        if c.key_gen.lookup(victim.key) == .Some(victim.gen) {
+            if c.remove(victim.key) {
+                return true
+            }
         }
     }
     c.order = []
@@ -415,7 +430,7 @@ priv fn etag_weak_match(if_none_match: str, etag: Option<str>) -> bool {
         if etag is .Some(e) {
             let norm_e = if e.starts_with("W/") { e[2..e.len()].clone() } else { e.clone() }
             let norm_t = if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
-            if norm_t == norm_e && norm_e.starts_with("\"") && norm_e.ends_with("\"") {
+            if norm_t == norm_e && norm_e.len() >= 2 && norm_e.starts_with("\"") && norm_e.ends_with("\"") {
                 return true
             }
         }
@@ -423,8 +438,35 @@ priv fn etag_weak_match(if_none_match: str, etag: Option<str>) -> bool {
     false
 }
 
-priv fn compute_logical_bytes(key: str, content_type: str, etag: Option<str>, vary_slots: [VarySlot], body_len: u64) -> u64 {
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn compute_logical_bytes(
+    key: str,
+    content_type: str,
+    content_encoding: Option<str>,
+    content_language: Option<str>,
+    etag: Option<str>,
+    vary_slots: [VarySlot],
+    body_len: u64,
+) -> u64 {
     let total = key.len() + content_type.len() + body_len
+    if content_encoding is .Some(ce) {
+        total += ce.len()
+    }
+    if content_language is .Some(cl) {
+        total += cl.len()
+    }
     if etag is .Some(et) {
         total += et.len()
     }
@@ -452,6 +494,37 @@ pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
     }
     if req.content_type.len() > 256 {
         return false
+    }
+    let ct_ok = try { validate_header_value(req.content_type)? }
+    if ct_ok is .Err(_) {
+        return false
+    }
+    if req.content_encoding is .Some(ce) {
+        if ce.len() > 256 {
+            return false
+        }
+        let ce_ok = try { validate_header_value(ce)? }
+        if ce_ok is .Err(_) {
+            return false
+        }
+    }
+    if req.content_language is .Some(cl) {
+        if cl.len() > 256 {
+            return false
+        }
+        let cl_ok = try { validate_header_value(cl)? }
+        if cl_ok is .Err(_) {
+            return false
+        }
+    }
+    if req.etag is .Some(et) {
+        if et.len() > 256 {
+            return false
+        }
+        let et_ok = try { validate_header_value(et)? }
+        if et_ok is .Err(_) {
+            return false
+        }
     }
     if !is_cacheable_status(req.status) {
         return false
@@ -520,7 +593,18 @@ pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
         }
     }
 
-    let logical_bytes = compute_logical_bytes(req.key, req.content_type, req.etag, vary_slots.view_of(), req.body.len())
+    // Canonicalize Vary slots lexicographically by lower_name so header order does not create duplicates.
+    vary_slots.sort_by { a, b => cmp_str_bytes(a.lower_name, b.lower_name) }
+
+    let logical_bytes = compute_logical_bytes(
+        req.key,
+        req.content_type,
+        req.content_encoding,
+        req.content_language,
+        req.etag,
+        vary_slots.view_of(),
+        req.body.len(),
+    )
     if logical_bytes > c.max_total_bytes {
         return false
     }
@@ -528,6 +612,8 @@ pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
     let entry = CachedResponse {
         status: req.status
         content_type: req.content_type.clone()
+        content_encoding: req.content_encoding.clone()
+        content_language: req.content_language.clone()
         etag: req.etag.clone()
         vary_slots: vary_slots
         body: req.body.clone()
@@ -562,6 +648,7 @@ pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
     if !is_new_key {
         if kept.is_empty() {
             c.entries.remove(req.key)
+            c.key_gen.remove(req.key)
             is_new_key = true
         } else {
             c.entries.insert(req.key.clone(), kept.clone())
@@ -582,7 +669,10 @@ pub fn HttpCache.store(mut c: HttpCache, req: StoreRequest) -> bool {
     c.total_variants += 1
     c.entries.insert(req.key.clone(), final_variants)
     if push_order {
-        c.order.push(req.key.clone())
+        let g = c.next_gen
+        c.next_gen += 1
+        c.key_gen.insert(req.key.clone(), g)
+        c.order.push(OrderEntry { key: req.key.clone(), gen: g })
         compact_order_if_needed(mut c)
     }
     true
@@ -603,7 +693,11 @@ pub fn HttpCache.lookup(
     }
     let .Some(variants) = c.entries.lookup(key) else { return .Miss }
 
-    for entry in variants {
+    // Iterate newest-first so newer representations take precedence over older variants.
+    let idx = variants.len()
+    while idx > 0 {
+        idx -= 1
+        let entry = variants[idx]
         let vary_ok = for vs in entry.vary_slots {
             if capture_header_values(request_headers, vs.lower_name) != vs.values {
                 break false
@@ -628,13 +722,15 @@ pub fn HttpCache.lookup(
         let residence = (now_secs - entry.stored_at_secs).to_u64()
         let total_age = entry.initial_age_secs + residence
 
-        if if_none_match is .Some(inm) {
-            if etag_weak_match(inm, entry.etag) {
-                let et_out = match entry.etag {
-                    .Some(e) => e.clone()
-                    .None => ""
+        if entry.status >= 200 && entry.status < 300 {
+            if if_none_match is .Some(inm) {
+                if etag_weak_match(inm, entry.etag) {
+                    let et_out = match entry.etag {
+                        .Some(e) => e.clone()
+                        .None => ""
+                    }
+                    return .NotModified { etag: et_out, age_secs: total_age }
                 }
-                return .NotModified { etag: et_out, age_secs: total_age }
             }
         }
         return .Hit { response: entry.clone(), age_secs: total_age }

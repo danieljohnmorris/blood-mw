@@ -333,6 +333,17 @@ pub fn CorsPolicy.evaluate(
         }
     }
 
+    if !p.allowed_methods.is_empty() {
+        let m_ok = for am in p.allowed_methods {
+            if am == method {
+                break true
+            }
+        } else { false }
+        if !m_ok {
+            return .Rejected("method not allowed")
+        }
+    }
+
     let hdrs: Vec<Header> = [
         Header { name: "Access-Control-Allow-Origin", value: allow_val },
         Header { name: "Vary", value: "Origin" },

@@ -313,3 +313,139 @@ test "Round 2 regressions: H01 malformed restrictive Cache-Control, H04 FIFO/Var
     assert lim.check("secret-client-ip", 1_000_000_000)?.allowed
     assert !lim.check("secret-client-ip", 1_000_000_000)?.allowed
 }
+
+test "Security audit regressions: GCRA overflow clock latch, Vary shadowing + metadata, FIFO ghost keys, CORS actual methods, header/ETag/304 validation" {
+    // 1. High: GcraLimiter.check_n must NOT latch last_now_ns on Overflow!
+    let lim = GcraLimiter.new(GcraConfig { rate: 1, period_ms: 1000, burst: 2, max_keys: 4 })?
+    assert lim.check("k1", 10_000_000_000)?.allowed
+    assert (try { lim.check("k1", std.u64.MAX)? }) is .Err(.Overflow(_))
+    // Subsequent normal checks on same and unrelated keys must still succeed!
+    assert lim.check("k1", 10_000_000_000)?.allowed
+    assert lim.check("k2", 12_000_000_000)?.allowed
+
+    // 2. High: HttpCache Vary shadowing (newer variant wins; unsorted Vary headers canonicalize & replace) + representation metadata.
+    let vc = HttpCache.new(true, 10, 4096)?
+    assert vc.store(StoreRequest {
+        method: "GET", key: "/doc", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .Some("\"v1\""), vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert vc.store(StoreRequest {
+        method: "GET", key: "/doc", status: 200, content_type: "application/json",
+        content_encoding: .Some("gzip"), content_language: .Some("en-GB"),
+        cache_control: "public, max-age=60", etag: .Some("\"v2\""), vary: .Some("Accept-Language, Accept-Encoding"),
+        request_headers: [
+            Header { name: "Accept-Language", value: "en-GB" },
+            Header { name: "Accept-Encoding", value: "gzip" },
+        ],
+        body: [2, 3], now_secs: 1001, initial_age_secs: 0,
+    })
+    // Matching request hits the newer variant (not shadowed by older unconditional variant) and preserves metadata!
+    let hit_v2 = vc.lookup("GET", "/doc", [
+        Header { name: "Accept-Language", value: "en-GB" },
+        Header { name: "Accept-Encoding", value: "gzip" },
+    ], .None, 1002)
+    if hit_v2 is .Hit { response, age_secs: _ } {
+        assert response.etag == .Some("\"v2\"")
+        assert response.content_encoding == .Some("gzip")
+        assert response.content_language == .Some("en-GB")
+    } else {
+        assert false
+    }
+    // Storing same Vary headers in reversed order replaces the variant instead of duplicating it!
+    let before_len = vc.len()
+    assert vc.store(StoreRequest {
+        method: "GET", key: "/doc", status: 200, content_type: "application/json",
+        content_encoding: .Some("gzip"), content_language: .Some("en-GB"),
+        cache_control: "public, max-age=60", etag: .Some("\"v3\""), vary: .Some("Accept-Encoding, Accept-Language"),
+        request_headers: [
+            Header { name: "Accept-Language", value: "en-GB" },
+            Header { name: "Accept-Encoding", value: "gzip" },
+        ],
+        body: [4, 5], now_secs: 1003, initial_age_secs: 0,
+    })
+    assert vc.len() == before_len
+    let hit_v3 = vc.lookup("GET", "/doc", [
+        Header { name: "Accept-Language", value: "en-GB" },
+        Header { name: "Accept-Encoding", value: "gzip" },
+    ], .None, 1004)
+    if hit_v3 is .Hit { response, age_secs: _ } {
+        assert response.etag == .Some("\"v3\"")
+    } else {
+        assert false
+    }
+
+    // 3. Medium: HttpCache FIFO eviction must not let stale ghost keys evict reinserted keys!
+    let fc = HttpCache.new(true, 2, 1024)?
+    assert fc.store(StoreRequest {
+        method: "GET", key: "/a", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert fc.store(StoreRequest {
+        method: "GET", key: "/b", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [2], now_secs: 1001, initial_age_secs: 0,
+    })
+    assert fc.remove("/a")
+    assert fc.store(StoreRequest {
+        method: "GET", key: "/a", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [3], now_secs: 1002, initial_age_secs: 0,
+    })
+    assert fc.store(StoreRequest {
+        method: "GET", key: "/c", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [4], now_secs: 1003, initial_age_secs: 0,
+    })
+    // /b was oldest live key and MUST be evicted; reinserted /a and new /c MUST remain!
+    assert fc.lookup("GET", "/b", [], .None, 1004) == .Miss
+    assert fc.lookup("GET", "/a", [], .None, 1004) is .Hit { .. }
+    assert fc.lookup("GET", "/c", [], .None, 1004) is .Hit { .. }
+
+    // 4. Medium: CorsPolicy.evaluate must enforce allowed_methods on non-preflight requests!
+    let cors = CorsPolicy.new(CorsConfig {
+        allow_any_origin: false
+        allowed_origins: ["https://app.example.com"]
+        allowed_methods: ["GET"]
+        allowed_headers: []
+        expose_headers: []
+        allow_credentials: true
+        max_age_secs: .None
+    })?
+    assert cors.evaluate("GET", .Some("https://app.example.com"), .None, []) is .Allowed(_)
+    assert cors.evaluate("POST", .Some("https://app.example.com"), .None, []) is .Rejected(_)
+
+    // 5. Low/Med: header CRLF validation in HttpCache.store, lone quote ETag rejected, 404 + If-None-Match: * NOT 304!
+    assert !vc.store(StoreRequest {
+        method: "GET", key: "/bad-ct", status: 200, content_type: "text/plain\r\nX-Injected: 1",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !vc.store(StoreRequest {
+        method: "GET", key: "/bad-etag", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .Some("\"ok\"\r\nX-Bad: 1"), vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert !vc.store(StoreRequest {
+        method: "GET", key: "/bad-ce", status: 200, content_type: "text/plain",
+        content_encoding: .Some("gzip\r\nX-Bad: 1"),
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    // Lone quote ETag `"` must NOT match If-None-Match: `"`
+    assert vc.store(StoreRequest {
+        method: "GET", key: "/lone-quote", status: 200, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .Some("\""), vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    assert vc.lookup("GET", "/lone-quote", [], .Some("\""), 1001) is .Hit { .. }
+    // Cached 404 without ETag must NOT become 304 NotModified on If-None-Match: *
+    assert vc.store(StoreRequest {
+        method: "GET", key: "/missing", status: 404, content_type: "text/plain",
+        cache_control: "public, max-age=60", etag: .None, vary: .None,
+        request_headers: [], body: [1], now_secs: 1000, initial_age_secs: 0,
+    })
+    let hit_404 = vc.lookup("GET", "/missing", [], .Some("*"), 1001)
+    assert hit_404 is .Hit { response: CachedResponse { status: 404, .. }, .. }
+}
