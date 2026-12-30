@@ -1,6 +1,7 @@
 # blood-mw
 
 [![CI](https://github.com/danieljohnmorris/blood-mw/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-mw/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-blood--mw-dc1f3a)](https://danieljohnmorris.github.io/blood-mw/)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-mw/?utm_source=github&utm_medium=badge)
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
@@ -15,6 +16,8 @@ Zero host capabilities, zero C/CRT FFI, deterministic & testable:
 - **Stateless CSRF Protection ([csrf.blood](./csrf.blood)):** Dedicated `CsrfKey` HMAC-SHA256 tokens bound to authenticated session ID + timestamp with constant-time MAC verification (`std.crypto.ct_eq`), key rotation, safe-method exemption, `Sec-Fetch-Site`, and configurable `require_origin` + `Origin` allowlist checks.
 - **Security Headers & CORS Policy ([security.blood](./security.blood)):** `SecurityHeaders.strict()` (HSTS, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`, plus optional CSP) and `CorsPolicy` (forbids `*` + `Allow-Credentials: true` at construction, validates preflight methods AND `Access-Control-Request-Headers`, emits `Vary` headers).
 - **Bounded HTTP Response Cache ([cache.blood](./cache.blood)):** Complete-`GET` in-memory HTTP cache with selected RFC 9111 semantics: shared-cache `Authorization`/`Cookie` restrictions, quote-aware conservative `Cache-Control` parsing, multi-variant `Vary` matching (distinguishing absent vs empty headers), weak `ETag` `If-None-Match` (`304 Not Modified`), `initial_age_secs` + residence `Age` accounting, logical metadata+body byte limits, and amortized O(1) FIFO eviction.
+
+- **Documentation (v0.2.0):** [danieljohnmorris.github.io/blood-mw/](https://danieljohnmorris.github.io/blood-mw/) · [Coming from Rust Tower](https://danieljohnmorris.github.io/blood-mw/from-tower.html)
 
 ## Security & Integration Notes
 
