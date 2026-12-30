@@ -5,6 +5,7 @@
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/blood-mw.svg)](https://bloodpkg.org/pkg/danieljohnmorris/blood-mw/)
 
 **Zero-capability (`caps: []`), pure-Blood HTTP middleware & security primitives (`namespace mw`) for [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).**
 
